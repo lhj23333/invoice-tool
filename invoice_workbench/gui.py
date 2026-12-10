@@ -876,7 +876,9 @@ class Workbench(tk.Tk):
         for entry in self.entries:
             entry.configure(state="normal" if editable else "readonly")
         self.review_button.configure(state="normal" if editable else "disabled")
-        can_recognize = editable and item["files"] and not item["verification"]["passed"]
+        verification = item["verification"] if item else {}
+        can_recognize = (editable and item["files"]
+                         and (not verification.get("passed") or verification.get("mode") == "manual"))
         self.recognize_button.configure(state="normal" if can_recognize else "disabled")
         self.status_choice.configure(state="readonly" if self.session_ok and not self.busy and item else "disabled")
         archivable = (self.session_ok and not self.busy and item
@@ -1082,20 +1084,36 @@ class Workbench(tk.Tk):
         if detail_title != self.details_title.get():
             self.details_title.set(detail_title)
         verification = item.get("verification", {})
-        messages = list(verification.get("issues", [])) if not verification.get("passed") else []
+        passed = bool(verification.get("passed"))
+        manual = passed and verification.get("mode") == "manual"
+        auto_issues = list(verification.get("auto_issues") or ()) if manual else []
+        messages = auto_issues if passed else list(verification.get("issues", []))
         if item.get("duplicate"):
             messages.insert(0, "存在同票冲突，请修正字段或移出错误记录。")
         if not item.get("company_match"):
             messages.append("购买方与报销公司不匹配，请核对公司设置。")
         self.review_messages = messages
-        title = "有未保存的核对修改" if self.dirty else "存在同票冲突" if item.get("duplicate") else "字段需要核对" if messages else "自动核验通过"
-        self.warning_text.set(title + (f" · 查看 {len(messages)} 项核验提示" if messages else ""))
-        tone = "error" if item.get("duplicate") else "warning" if self.dirty or not verification.get("passed") or not item.get("company_match") else "success"
+        if self.dirty:
+            title = "有未保存的核对修改"
+        elif item.get("duplicate"):
+            title = "存在同票冲突"
+        elif manual:
+            title = "人工核验通过"
+        elif not passed or messages:
+            title = "字段需要核对"
+        else:
+            title = "自动核验通过"
+        if manual and auto_issues:
+            title += f" · 查看 {len(auto_issues)} 项原件识别提示"
+        elif messages:
+            title += f" · 查看 {len(messages)} 项核验提示"
+        self.warning_text.set(title)
+        tone = "error" if item.get("duplicate") else "warning" if self.dirty or not passed or not item.get("company_match") else "success"
         self.detail_status.configure(text=state_label(item))
         if item.get("reimbursement_status") in OCCUPIED_STATUSES or item.get("archived"):
             self.detail_status.set_tone("occupied")
         else:
-            self.detail_status.set_tone("error" if item.get("duplicate") else "warning" if messages else "success")
+            self.detail_status.set_tone("error" if item.get("duplicate") else "warning" if not passed or not item.get("company_match") else "success")
         background, foreground = getattr(COLORS, tone + "_bg"), getattr(COLORS, tone)
         self.review_banner.configure(background=background, foreground=foreground, activebackground=background,
                                       activeforeground=foreground, highlightbackground=background,
@@ -1826,12 +1844,33 @@ class Workbench(tk.Tk):
             self.status_text.set("系统数据库已恢复初始化。")
         self.task("正在恢复初始化…", work, done, preserve_edits=False)
 
-    def save_review(self):
+    def save_review(self, *, confirm_manual: bool = False):
         item = self.selected_item()
-        if item and self.store:
-            fields = {k: v.get() for k, v in self.fields.items()}
-            invoice_id, revision = item["id"], self.snapshot["revision"]
-            self.task("保存字段并自动核验…", lambda: self.store.review(revision, invoice_id, fields), preserve_edits=False)
+        if not item or not self.store:
+            return
+        fields = {k: v.get() for k, v in self.fields.items()}
+        invoice_id, revision = item["id"], self.snapshot["revision"]
+        store = self.store
+
+        def done(_result):
+            if confirm_manual:
+                return
+            current = self.invoices_by_id.get(invoice_id)
+            verification = (current or {}).get("verification", {})
+            if verification.get("passed") or not verification.get("can_manual_confirm"):
+                return
+            issues = "\n".join(verification.get("issues", [])) or "本地识别未能确认全部票面字段。"
+            prompt = (f"自动核验未能通过，原因如下：\n\n{issues}\n\n"
+                      "如已核对原票并确认上方字段与票面一致，可将当前字段作为人工核验通过保存。\n"
+                      "人工核验绑定当前原件，原件被替换或字段再修改后需要重新核验。")
+            if not messagebox.askyesno("确认人工核验", prompt, parent=self):
+                return
+            self.task("保存人工核验…", lambda: store.review(self.snapshot["revision"], invoice_id, fields,
+                                                             confirm_manual=True), preserve_edits=False)
+
+        self.task("保存字段并自动核验…", lambda: store.review(revision, invoice_id, fields,
+                                                               confirm_manual=confirm_manual),
+                  done, preserve_edits=False)
 
     def archive_invoice(self):
         item = self.selected_item()

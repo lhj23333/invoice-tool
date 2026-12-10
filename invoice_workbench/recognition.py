@@ -1,8 +1,10 @@
 from functools import lru_cache
 from io import BytesIO
+import math
 from pathlib import Path
 import re
 import subprocess
+from statistics import median
 from tempfile import TemporaryDirectory
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -14,8 +16,13 @@ from .domain import UserError
 
 
 ROOT = Path(__file__).resolve().parent.parent
-EVIDENCE_VERSION = 3
-MIN_SCORE = 0.98
+EVIDENCE_VERSION = 6
+# 轻度倾斜的整页扫描件：只用宽文本框的顶边估计旋转角，避免逐点配准的高开销。
+DESKEW_MIN_ANGLE = 0.3
+DESKEW_MAX_ANGLE = 12.0
+DESKEW_MIN_SCORE = 0.5
+# 实拍/扫描数电票的汉字与税号常落在 0.85-0.97 区间；阈值过低会把错误字当成可靠文本。
+MIN_SCORE = 0.85
 # 金额行的行级置信度可以略低于其它关键字段，但必须与同页中文大写金额精确一致（到分）才能采用。
 AMOUNT_SCORE_FLOOR = 0.88
 MAX_OFD_XML_BYTES = 32 * 1024 * 1024
@@ -147,29 +154,74 @@ def amount_cross_checked(text, cents, low_lines=()):
     return True
 
 
+def _distance(first, second):
+    return math.hypot(second[0] - first[0], second[1] - first[1])
+
+
+def _deskew_angle(quads):
+    """用宽文本框顶边的中位角估计整页倾斜；不逐个像素做霍夫变换。"""
+    angles = []
+    for points, score in quads:
+        if len(points) < 4 or score < DESKEW_MIN_SCORE:
+            continue
+        top, side = _distance(points[0], points[1]), _distance(points[1], points[2])
+        if top <= 2.5 * max(side, 1.0):
+            continue
+        angles.append(math.atan2(points[1][1] - points[0][1], points[1][0] - points[0][0]))
+    if not angles:
+        return 0.0
+    angle = median(angles)
+    return angle if DESKEW_MIN_ANGLE <= abs(math.degrees(angle)) <= DESKEW_MAX_ANGLE else 0.0
+
+
+def _deskew_points(points, angle, center):
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    cx, cy = center
+    return [(cx + (x - cx) * cos_a - (y - cy) * sin_a,
+             cy + (x - cx) * sin_a + (y - cy) * cos_a) for x, y in points]
+
+
+def _text_box(points, text, score, angle, center):
+    """把四点多边形反向旋转为轴对齐框，供拼行和二维栏位提取共用。"""
+    if angle:
+        points = _deskew_points(points, -angle, center)
+    xs, ys = [point[0] for point in points], [point[1] for point in points]
+    left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
+    height = max(1.0, bottom - top)
+    return {"text": str(text), "score": float(score), "left": float(left), "top": float(top),
+            "right": float(right), "bottom": float(bottom), "height": float(height)}
+
+
 def recognize_image(image):
     import numpy as np
 
     image = ImageOps.exif_transpose(image).convert("RGB")
     image.thumbnail((3000, 3000))
+    width, height = image.size
     output = _engine()(np.ascontiguousarray(np.asarray(image)[:, :, ::-1]))
-    cells = []
+    quads = []
     if output.boxes is not None and output.txts:
         for vertices, text, score in zip(output.boxes, output.txts, output.scores):
-            left, top = vertices.min(axis=0)
-            height = max(1.0, vertices[:, 1].max() - top)
-            cells.append((float(top + height / 2), float(left), float(height), float(score), text))
+            points = np.asarray(vertices, dtype=float).reshape(-1, 2)
+            quads.append(([(float(x), float(y)) for x, y in points], float(score), str(text)))
+    # ±1.5°~±2.5° 的扫描倾斜足以让左右两栏在 Y 轴错开半行；按整页中位角一次纠偏。
+    angle = _deskew_angle([(points, score) for points, score, _ in quads])
+    center = (width / 2, height / 2)
+    boxes = [_text_box(points, text, score, angle, center) for points, score, text in quads]
+    cells = [(box["top"] + box["height"] / 2, box["left"], box["height"], box["score"], box["text"])
+             for box in boxes]
     raw_lines, reliable_lines, low_lines = [], [], []
-    for _, height, row in _text_rows(cells):
-        raw_line = _render_row(height, row, 0)
+    for _, row_height, row in _text_rows(cells):
+        raw_line = _render_row(row_height, row, 0)
         raw_lines.append(raw_line)
         # 低分行保留原始文本和得分，供字段级复核（金额大小写交叉校验）使用。
         if (lowest := min(score for _, score, _ in row)) < MIN_SCORE:
-            reliable_lines.append(_render_row(height, row, MIN_SCORE))
+            reliable_lines.append(_render_row(row_height, row, MIN_SCORE))
             low_lines.append((lowest, raw_line))
         else:
             reliable_lines.append(raw_line)
-    return "\n".join(raw_lines), "\n".join(reliable_lines), low_lines
+    # 纠偏后的二维框是买卖方分栏提取的原始证据，不能从拼行后的空格反推。
+    return "\n".join(raw_lines), "\n".join(reliable_lines), low_lines, boxes
 
 
 def recognize_raster(data):

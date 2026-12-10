@@ -25,7 +25,8 @@ from .extract import (MAX_BYTES, MAX_MESSAGE_BYTES, MULTIPLE_INVOICE_IDENTIFIERS
                       has_invoice_title, has_required_fields, inspect_mail_document)
 from .filesystem import check_delete_access, is_directory_link
 from .session import WriterGuard, process_running
-from .verification import FIELDS, TITLES, comparable, original_evidence, verify_record
+from .verification import (FIELDS, TITLES, comparable, manual_confirmation, manual_verified, original_evidence,
+                           same_field, verify_record)
 
 INVOICE_STATUSES = {"available", "reserved", "submitted", "reimbursed", "returned"}
 OCCUPIED_STATUSES = {"reserved", "submitted", "reimbursed"}
@@ -70,7 +71,8 @@ def _record_identity(item: dict, *, allow_unconfirmed=False) -> str | None:
         len(item["files"]) == 1 and MULTIPLE_INVOICE_IDENTIFIERS_WARNING in item.get("warnings", ())
     ):
         return None
-    if (not allow_unconfirmed and item.get("ocr_unconfirmed")
+    # 人工核验通过后，票号由用户核对确认，必须恢复同票去重与原件归并。
+    if (not allow_unconfirmed and item.get("ocr_unconfirmed") and not manual_verified(item)
             and item.get("reimbursement_status") not in OCCUPIED_STATUSES):
         return None
     return identity(item)
@@ -277,6 +279,10 @@ class Store:
                     self.data["schema"] = 3
                     self.data.setdefault("import_runs", [])
                     self._save()
+                # 人工核验绑定在原件哈希上；重新打开时重算，原件被替换后立即失效。
+                for item in self.data["invoices"]:
+                    if item.get("manual_verification"):
+                        self._verify(item)
             else:
                 self.data = {"schema": 3, "revision": 0, "company": {"name": "", "tax_id": ""},
                              "invoices": [], "batches": [], "import_runs": []}
@@ -469,6 +475,9 @@ class Store:
     def _verify(self, item, *, cache=None, index=None):
         read = self._read_original if index is None else lambda file: index.read_original(self, file)
         item["verification"] = verify_record(item, read, cache=cache)
+        if item.get("manual_verification") and manual_confirmation(item) is None:
+            # 原件或字段已经变化，旧的人工确认不能再作为审计依据。
+            item.pop("manual_verification", None)
         item["reviewed"] = item["verification"]["passed"]
 
     def _upgrade_invoices(self):
@@ -1294,18 +1303,39 @@ class Store:
             self._save_import_report(result)
         return result
 
-    def review(self, revision: int, invoice_id: str, fields: dict):
+    def review(self, revision: int, invoice_id: str, fields: dict, *, confirm_manual: bool = False):
         cleaned = validate_invoice(fields)
         with self.change(revision):
             item = self.invoice(invoice_id)
             if item.get("reimbursement_status") in OCCUPIED_STATUSES:
                 raise UserError("该票已选入批次、已提交或已报销，无法修改字段。请在发票详情中将状态改为已退回或可用。")
-            key = _record_identity({**item, **cleaned})
+            # 字段一改，旧的人工确认即失效，必须先重新通过自动核验或再次确认。
+            if item.get("manual_verification") and any(
+                    not same_field(field, cleaned.get(field, ""), item.get(field, "")) for field in FIELDS):
+                item.pop("manual_verification", None)
+            item.update(cleaned)
+            self._verify(item)
+            verification = item["verification"]
+            if confirm_manual:
+                if verification["passed"] and verification.get("mode") == "auto":
+                    # 自动核验已通过时无需人工确认，清除旧的手工确认记录。
+                    item.pop("manual_verification", None)
+                elif not verification["passed"]:
+                    if not verification.get("can_manual_confirm"):
+                        reasons = "；".join(verification.get("issues", [])[:3]) or "存在无法人工确认的原件问题。"
+                        raise UserError(f"无法人工确认：{reasons}请补充单张发票原件后重试。")
+                    item["manual_verification"] = {
+                        "confirmed_at": now(),
+                        "file_hashes": sorted(file["hash"] for file in item["files"]),
+                        "fields": {field: cleaned.get(field, "") for field in FIELDS},
+                    }
+                    self._verify(item)
+            # 人工确认按当前票号检查同票冲突，不能因 ocr_unconfirmed 跳过防重保护。
+            manual = confirm_manual or manual_verified(item)
+            key = identity(item) if manual else _record_identity(item)
             if key and any(i["id"] != invoice_id and _protects_identity(i) and _record_identity(i) == key
                            for i in self.data["invoices"]):
                 raise UserError("存在同号码与代码的发票，请修正错误票号或移出错误记录。")
-            item.update(cleaned)
-            self._verify(item)
 
     def recognize_again(self, revision: int, invoice_id: str):
         with self.change(revision):
@@ -1314,6 +1344,8 @@ class Store:
                 raise UserError("请对未占用且仍在资料中的发票重新识别。")
             if not item["files"]:
                 raise UserError("请补充发票原件后再重新识别。")
+            # 重新识别会刷新原件证据，旧的人工确认不再适用；先尝试恢复自动核验。
+            item.pop("manual_verification", None)
             cache = {}
             sources = [original_evidence(file, self._read_original, refresh=True, cache=cache) for file in item["files"]]
             for field in FIELDS:

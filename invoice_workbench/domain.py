@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from functools import reduce
 from math import gcd
 import re
+import unicodedata
 
 
 class UserError(ValueError):
@@ -30,8 +31,31 @@ def yuan(cents: int) -> str:
     return f"{cents // 100}.{cents % 100:02d}"
 
 
+# NFKC 覆盖康熙部首（U+2F00–U+2FDF），但不覆盖 CJK Radicals Supplement 中
+# 没有兼容分解的部首变体。这里补充 CJKRadicals.txt 的映射，并补上“⻝”(U+2EDD)
+# 这一未列入该文件的“食”部首变体，使 PDF 文字层里的部首字形与标准汉字等价。
+_CJK_RADICAL_FOLDS = str.maketrans({
+    chr(int(source, 16)): chr(int(target, 16)) for source, target in (
+        ("2EA6", "4E2C"), ("2EB0", "7E9F"), ("2EC5", "89C1"), ("2EC8", "8BA0"),
+        ("2EC9", "8D1D"), ("2ECB", "8F66"), ("2ED0", "9485"), ("2ED3", "957F"),
+        ("2ED4", "95E8"), ("2ED9", "97E6"), ("2EDA", "9875"), ("2EDB", "98CE"),
+        ("2EDC", "98DE"), ("2EDD", "98DF"), ("2EE0", "9963"), ("2EE2", "9A6C"),
+        ("2EE5", "9C7C"), ("2EE6", "9E1F"), ("2EE7", "5364"), ("2EE8", "9EA6"),
+        ("2EE9", "9EC4"), ("2EEA", "9EFE"), ("2EEB", "6589"), ("2EEC", "9F50"),
+        ("2EED", "6B6F"), ("2EEE", "9F7F"), ("2EEF", "7ADC"), ("2EF0", "9F99"),
+        ("2EF2", "4E80"), ("2EF3", "9F9F"),
+    )
+})
+
+
+def normalize_unicode(text: str) -> str:
+    """把兼容汉字（康熙部首/CJK 部首变体）与全半角写法折回标准 Unicode。"""
+    return unicodedata.normalize("NFKC", str(text)).translate(_CJK_RADICAL_FOLDS)
+
+
 def normalize_name(text: str) -> str:
-    return re.sub(r"\s+", "", text).replace("（", "(").replace("）", ")")
+    # 兼容汉字折回标准汉字后，再忽略空白与括号宽度差异，避免文字层/图像层假不一致。
+    return re.sub(r"\s+", "", normalize_unicode(text))
 
 
 def comparable(field: str, value: str) -> str:
@@ -44,7 +68,7 @@ def comparable(field: str, value: str) -> str:
     if field in {"buyer_name", "seller_name"}:
         return normalize_name(value)
     if field == "buyer_tax_id":
-        return "".join(value.split()).upper()
+        return "".join(normalize_unicode(value).split()).upper()
     return value
 
 
@@ -61,6 +85,9 @@ def identity(invoice: dict) -> str | None:
 def validate_invoice(fields: dict) -> dict:
     cleaned = {k: str(fields.get(k, "")).strip() for k in
                ("number", "code", "date", "buyer_name", "buyer_tax_id", "seller_name", "note")}
+    # 抬头按 NFKC 落库，兼容汉字与全角括号不再以变体形式保存；备注保持用户原文。
+    for field in ("buyer_name", "seller_name"):
+        cleaned[field] = normalize_unicode(cleaned[field])
     if not re.fullmatch(r"\d{8}|\d{20}", cleaned["number"]):
         raise UserError("请核对发票号码：支持 8 位传统票号或 20 位数电票号。")
     if len(cleaned["number"]) == 8 and not re.fullmatch(r"\d{10}|\d{12}", cleaned["code"]):

@@ -61,7 +61,8 @@ class LayerOcrComparisonTests(unittest.TestCase):
         self.assertEqual(parsed["warnings"], [])
         self.assertFalse(parsed.get("ocr_unconfirmed"))
         self.assertEqual(parsed["amount_cents"], 60000)
-        self.assertEqual(parsed["buyer_name"], "示例（深圳）科技有限公司")
+        # NFKC 工作文本把全角括号折成半角，提取结果与比对口径保持一致。
+        self.assertEqual(parsed["buyer_name"], "示例(深圳)科技有限公司")
         self.assertEqual(parsed["buyer_tax_id"], TAX)
 
     def test_real_difference_is_still_reported(self):

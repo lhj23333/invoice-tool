@@ -17,6 +17,9 @@ __pycache__/
 /demo-data/
 /local-settings.json
 
+# Local benchmark datasets and reports
+/benchmarks/
+
 # Development output
 /.test-*/
 /.test-*.json
