@@ -45,7 +45,7 @@ def import_mailbox(store, revision, mailbox, folder, source, bounds, blocked, pr
             raise CollectionCancelled()
         stats["screen_seconds"] = round(perf_counter() - started, 2)
         return store.import_mail(revision, source, stats.pop("scanned"), rows, progress,
-                                 screening=stats, checkpoint=checkpoint)
+                                 screening=stats, checkpoint=checkpoint, cancelled=cancelled)
 
 
 def _check_duplicate_path(store, source, path):

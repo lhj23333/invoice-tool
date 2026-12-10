@@ -214,6 +214,91 @@ class GuiTests(unittest.TestCase):
         self.assertFalse(self.app.busy)
         self.assertEqual(self.app.status_text.get(), "已取消收票任务。")
 
+    def test_cancelled_mail_task_refreshes_snapshot_when_background_commit_finishes(self):
+        source = self.root / "race"
+        write_invoice(source)
+        revision = self.app.snapshot["revision"]
+        cancelled, release, committed = Event(), Event(), Event()
+
+        def work():
+            release.wait(5)
+            self.app.store.import_folder(revision, str(source))
+            committed.set()
+            cancelled.set()
+            return "late"
+
+        self.app.task("正在收票", work, cancelled=cancelled)
+        self.app.update()
+        self.app.cancel_task_button.invoke()
+        self.assertFalse(self.app.busy)
+        release.set()
+        try:
+            self.assertTrue(committed.wait(5))
+            deadline = time.monotonic() + 5
+            while self.app.snapshot["revision"] == revision and time.monotonic() < deadline:
+                self.app.update()
+                time.sleep(0.01)
+            self.assertGreater(self.app.snapshot["revision"], revision)
+            self.assertEqual(len(self.app.tree.get_children()), 1)
+        finally:
+            release.set()
+
+    def test_done_event_queued_before_cancel_still_refreshes_snapshot(self):
+        source = self.root / "done-race"
+        write_invoice(source)
+        revision = self.app.snapshot["revision"]
+        finished, cancelled = Event(), Event()
+
+        def work():
+            self.app.store.import_folder(revision, str(source))
+            finished.set()
+            return "done"
+
+        self.app.task("正在读票", work, cancelled=cancelled)
+        self.assertTrue(finished.wait(5))
+        deadline = time.monotonic() + 5
+        while self.app.events.qsize() == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(self.app.events.qsize(), 0)
+        self.app.cancel_task_button.invoke()
+        self.assertFalse(self.app.busy)
+        deadline = time.monotonic() + 5
+        while self.app.snapshot["revision"] == revision and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertGreater(self.app.snapshot["revision"], revision)
+        self.assertEqual(len(self.app.tree.get_children()), 1)
+
+    def test_pending_sync_survives_read_only_task_started_after_cancel(self):
+        source = self.root / "read-only-race"
+        write_invoice(source)
+        revision = self.app.snapshot["revision"]
+        cancelled, release, committed, hold = Event(), Event(), Event(), Event()
+
+        def mail_work():
+            release.wait(5)
+            self.app.store.import_folder(revision, str(source))
+            committed.set()
+            cancelled.set()
+            return "late"
+
+        self.app.task("正在收票", mail_work, cancelled=cancelled)
+        self.app.update()
+        self.app.cancel_task_button.invoke()
+        release.set()
+        self.assertTrue(committed.wait(5))
+        # 不处理 sync 事件，先启动一个只读任务；同步必须延迟到它结束后执行。
+        self.app.task("只读任务", lambda: hold.wait(2), reload_after=False)
+        self.app.update()
+        self.assertTrue(self.app.busy)
+        hold.set()
+        deadline = time.monotonic() + 5
+        while self.app.snapshot["revision"] == revision and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertGreater(self.app.snapshot["revision"], revision)
+        self.assertEqual(len(self.app.tree.get_children()), 1)
+
     def test_native_close_releases_workspace_while_connecting_mail(self):
         cancelled = Event()
         workspace = self.app.store

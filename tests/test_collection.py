@@ -26,7 +26,7 @@ from invoice_workbench.mail import (
 )
 from invoice_workbench.outlook_auth import CLIENT_ID_ENV, CLIENT_ID_FILE, OutlookOAuth, configured_client_id
 from invoice_workbench.store import Store
-from invoice_workbench.workflow import remove_duplicate_files
+from invoice_workbench.workflow import import_mailbox, remove_duplicate_files
 from .helpers import StoreFixture, write_invoice, xml_invoice
 
 
@@ -779,6 +779,82 @@ class CollectionTests(StoreFixture, unittest.TestCase):
         self.assertTrue(record["verification"]["passed"])
         self.assertEqual(self.store.original(record["files"][0]), renamed)
         self.assertEqual(self.store.original(self.store.batch(batch)["items"][0]["files"][0]), renamed)
+
+    def test_cancelled_mail_archive_rolls_back_without_leaving_new_files(self):
+        content = (SAMPLES / "sample-01.pdf").read_bytes()
+        rows = self.collect_sample_mail(1, [("first.pdf", content), ("second.pdf", content + b"\r\n")])
+        revision = self.rev()
+        cancelled = Event()
+
+        class Mailbox:
+            profile = ("imap.example.com", 993)
+
+        def collect(mailbox, folder, bounds, blocked, staging, progress, *, deep_scan=False, previous=None,
+                    checkpoint=None, cancelled=None):
+            checkpoint["uidvalidity"] = "1"
+            checkpoint["messages"] = {"1": ("digest", "deep")}
+            return {"scanned": 2, "reused": 0, "deferred": 0, "ocr_files": 0}, rows
+
+        def report_progress(message):
+            if "正在核验邮件文件 2 / 2" in message:
+                cancelled.set()
+
+        with patch("invoice_workbench.workflow.collect", side_effect=collect):
+            with self.assertRaises(CollectionCancelled):
+                import_mailbox(self.store, revision, Mailbox(), "INBOX", "收件箱", None, [], report_progress,
+                               cancelled=cancelled)
+        self.assertEqual(self.store.data["revision"], revision)
+        self.assertEqual(self.store.data["invoices"], [])
+        self.assertEqual(self.store.data.get("mail_reviews", {}), {})
+        self.assertEqual(self.store.data.get("import_runs", []), [])
+        self.assertFalse(self.store.data.get("mail_scan"))
+        self.assertFalse(list((self.store.root / "objects").iterdir()))
+
+        # 取消后必须能继续写入：索引 revision 未被推进，不应出现 stale revision 失败。
+        other = self.root / "after-cancel"
+        write_invoice(other)
+        report = self.store.import_folder(self.rev(), str(other))
+        self.assertEqual(report["imported"], 1)
+        self.assertEqual(self.store.data["revision"], revision + 1)
+
+    def test_cancel_rollback_keeps_existing_originals_and_removes_review_files(self):
+        original = (SAMPLES / "sample-01.pdf").read_bytes()
+        first = self.store.import_files(self.rev(), [SAMPLES / "sample-01.pdf"])
+        existing = self.store.original(self.store.invoice(first["items"][0]["invoice_id"])["files"][0])
+        existing_bytes = existing.read_bytes()
+
+        review_row, = self.collect_sample_mail(1, [("review.pdf", original + b"\r\n")])
+        self.assertNotIn("error", review_row)
+        review_row["mail_review"] = "请人工核对发票原件。"
+        normal_rows = self.collect_sample_mail(2, [("normal.pdf", original + b"\r\n\r\n")])
+        revision = self.rev()
+        cancelled = Event()
+
+        def report_progress(message):
+            if "正在核验邮件文件 2 / 2" in message:
+                cancelled.set()
+
+        with self.assertRaises(CollectionCancelled):
+            self.store.import_mail(revision, "收件箱", 2, [review_row, *normal_rows], report_progress,
+                                   cancelled=cancelled)
+        self.assertEqual(self.store.data["revision"], revision)
+        self.assertTrue(existing.is_file())
+        self.assertEqual(existing.read_bytes(), existing_bytes)
+        self.assertFalse(list((self.store.root / "objects").glob("review-*")))
+
+    def test_archive_rollback_on_user_error_removes_only_new_files(self):
+        first = self.store.import_files(self.rev(), [SAMPLES / "sample-01.pdf"])
+        existing = self.store.original(self.store.invoice(first["items"][0]["invoice_id"])["files"][0])
+        before = {path for path in (self.store.root / "objects").rglob("*") if path.is_file()}
+        rows = self.collect_sample_mail(1, [("new.pdf", (SAMPLES / "sample-01.pdf").read_bytes() + b"\r\n")])
+        revision = self.rev()
+        with patch.object(self.store, "_save_import_report", side_effect=UserError("模拟保存失败")):
+            with self.assertRaises(UserError):
+                self.store.import_mail(revision, "收件箱", 1, rows)
+        self.assertEqual(self.store.data["revision"], revision)
+        self.assertTrue(existing.is_file())
+        after = {path for path in (self.store.root / "objects").rglob("*") if path.is_file()}
+        self.assertEqual(after, before)
 
     def test_imap_profile_selects_known_service_or_explicit_tls_endpoint(self):
         self.assertEqual(mailbox_profile("name@QQ.COM"), ("name@qq.com", "imap.qq.com", 993))

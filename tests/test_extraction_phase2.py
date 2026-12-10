@@ -8,11 +8,13 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from invoice_workbench.domain import UserError
 from invoice_workbench.extract import (AMOUNT_UNCONFIRMED_WARNING, MULTIPLE_INVOICE_IDENTIFIERS_WARNING,
-                                      _ofd_structured_values, extract, from_recognition, from_text,
-                                      inspect_mail_document)
+                                      OFD_LAYER_CONFLICT_WARNING, _ofd_structured_values, extract,
+                                      from_recognition, from_text, inspect_mail_document)
 from invoice_workbench.labels import selectable
 from invoice_workbench.recognition import (AMOUNT_SCORE_FLOOR, EVIDENCE_VERSION, amount_cross_checked,
                                            chinese_amount, ofd_document)
+from invoice_workbench.store import _ImportIndex
+from invoice_workbench.verification import verify_record
 from tests.helpers import BUYER, TAX, StoreFixture, write_invoice
 
 NUMBER = "25442000000012345682"
@@ -169,22 +171,39 @@ class SideBySideLayoutTests(unittest.TestCase):
         self.assertFalse(parsed.get("buyer_tax_id"))
 
 
-def ofd_package(*, custom="", page="", template="", tags=None, attachment=b"", extra=()):
+def _ofd_page(content, template_id=""):
+    reference = f'<ofd:Template TemplateID="{template_id}"/>' if template_id else ""
+    return ('<?xml version="1.0" encoding="UTF-8"?><ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">'
+            f"{reference}<ofd:Content>{content}</ofd:Content></ofd:Page>")
+
+
+def ofd_package(*, custom="", page="", template="", tags=None, attachment=b"", extra=(),
+                pages=None, page_template="", template_id="", templates=(), template_pages=None):
     """构造最小 OFD 包：OFD.xml 的 CustomDatas、页面/模板文字层与可选结构化附件。"""
+    if template_pages is None:
+        template_pages = ((template_id, "Tpls/Tpl_0/Content.xml"),) if template_id else ()
+    common = "".join(
+        f'<ofd:TemplatePage ID="{identity}" Name="tpl{index}" BaseLoc="{base}"/>'
+        for index, (identity, base) in enumerate(template_pages)
+    )
+    common = f"<ofd:CommonData>{common}</ofd:CommonData>" if common else ""
     document = ('<?xml version="1.0" encoding="UTF-8"?>'
                 '<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" DocType="OFD" Version="1.0"><ofd:DocBody><ofd:DocInfo>'
                 f"{custom}</ofd:DocInfo><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>")
+    entries = pages if pages is not None else ((page, page_template),)
     with BytesIO() as buffer:
         with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
             archive.writestr("OFD.xml", document)
-            archive.writestr("Doc_0/Document.xml", '<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016"/>')
-            archive.writestr("Doc_0/Pages/Page_0/Content.xml",
-                             '<?xml version="1.0" encoding="UTF-8"?><ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">'
-                             f"<ofd:Content>{page}</ofd:Content></ofd:Page>")
+            # TemplatePage 属于 Document.xml 的 CommonData，不能写在 OFD.xml。
+            archive.writestr("Doc_0/Document.xml",
+                             '<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">'
+                             f"{common}</ofd:Document>")
+            for index, (content, reference) in enumerate(entries):
+                archive.writestr(f"Doc_0/Pages/Page_{index}/Content.xml", _ofd_page(content, reference))
             if template:
-                archive.writestr("Doc_0/Tpls/Tpl_0/Content.xml",
-                                 '<?xml version="1.0" encoding="UTF-8"?><ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">'
-                                 f"<ofd:Content>{template}</ofd:Content></ofd:Page>")
+                archive.writestr("Doc_0/Tpls/Tpl_0/Content.xml", _ofd_page(template))
+            for index, content in enumerate(templates, 1 if template else 0):
+                archive.writestr(f"Doc_0/Tpls/Tpl_{index}/Content.xml", _ofd_page(content))
             if tags is not None:
                 archive.writestr("Doc_0/Tags/CustomTags.xml",
                                  '<?xml version="1.0" encoding="UTF-8"?><ofd:CustomTags xmlns:ofd="http://www.ofdspec.org/2016">'
@@ -309,6 +328,206 @@ class OfdStructureTests(unittest.TestCase):
                          "含 DTD 的部件必须被忽略而不是解析")
         with self.assertRaises(UserError):
             ofd_document(ofd_package(extra=[("../escape.xml", "<x/>")]))
+
+
+def ofd_page_lines(*, number="99999951", date="2020年10月10日", amount="¥318.00",
+                    buyer="科游迈利有限公司", tax="9150010807MGZHI002"):
+    lines = (f"发票号码：{number} 开票日期：{date}",
+             "购买方信息",
+             f"名称：{buyer}",
+             f"统一社会信用代码/纳税人识别号：{tax}",
+             f"价税合计（小写）{amount}")
+    return "".join(text_object(f"t{index}", 20, 10 + index * 8, line) for index, line in enumerate(lines))
+
+
+def verify_ofd(data, parsed):
+    item = {field: parsed.get(field, "") for field in
+            ("number", "code", "date", "amount_cents", "buyer_name", "buyer_tax_id", "seller_name")}
+    item["files"] = [{"name": "invoice.ofd", "hash": "a" * 64, "recognition": parsed}]
+    return verify_record(item, lambda file: (Path("invoice.ofd"), data))
+
+
+class OfdLayerConsistencyTests(StoreFixture, unittest.TestCase):
+    def test_structured_fields_conflicting_with_page_text_block_auto_verification(self):
+        cases = {
+            "amount": (ofd_page_lines(amount="¥418.00"), 31800),
+            "date": (ofd_page_lines(date="2021年10月10日"), 31800),
+            "buyer": (ofd_page_lines(buyer="科游迈利贸易有限公司"), 31800),
+        }
+        for name, (page, amount) in cases.items():
+            with self.subTest(name=name):
+                data = ofd_package(custom=FULL_CUSTOM, page=page)
+                with mock.patch("invoice_workbench.extract.recognize_ofd",
+                                side_effect=AssertionError("结构层冲突时不应渲染页面")):
+                    parsed = extract(data, ".ofd")
+                self.assertEqual(parsed["method"], "OFD 结构提取")
+                self.assertEqual(parsed["amount_cents"], amount)
+                self.assertIn(OFD_LAYER_CONFLICT_WARNING, parsed["warnings"])
+                result = verify_ofd(data, parsed)
+                self.assertFalse(result["passed"])
+                self.assertTrue(result["can_manual_confirm"])
+
+    def test_negative_page_amount_warning_is_preserved(self):
+        data = ofd_package(custom=FULL_CUSTOM, page=ofd_page_lines(amount="¥-418.00"))
+        with mock.patch("invoice_workbench.extract.recognize_ofd",
+                        side_effect=AssertionError("结构层完整时不应渲染页面")):
+            parsed = extract(data, ".ofd")
+        self.assertEqual(parsed["amount_cents"], 31800)
+        self.assertTrue(any("红字" in warning for warning in parsed["warnings"]))
+        result = verify_ofd(data, parsed)
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["can_manual_confirm"])
+
+    def test_consistent_page_text_keeps_structure_without_warnings(self):
+        custom = FULL_CUSTOM.replace("科游迈利有限公司", "科游迈利（深圳）有限公司")
+        data = ofd_package(custom=custom, page=ofd_page_lines(buyer="科游迈利(深圳)有限公司"))
+        page = from_text(ofd_document(data)["text"])
+        self.assertEqual(page["buyer_name"], "科游迈利(深圳)有限公司")
+        self.assertEqual(page["amount_cents"], 31800)
+        with mock.patch("invoice_workbench.extract.recognize_ofd",
+                        side_effect=AssertionError("结构层一致时不应渲染页面")):
+            parsed = extract(data, ".ofd")
+        self.assertEqual(parsed["method"], "OFD 结构提取")
+        self.assertEqual(parsed["warnings"], [])
+        self.assertTrue(verify_ofd(data, parsed)["passed"])
+
+    def test_conflict_needs_manual_confirmation_before_selection(self):
+        data = ofd_package(custom=FULL_CUSTOM, page=ofd_page_lines(amount="¥418.00"))
+        self.store.set_company(self.rev(), "科游迈利有限公司", "9150010807MGZHI002")
+        (self.input / "invoice.ofd").write_bytes(data)
+        with mock.patch("invoice_workbench.extract.recognize_ofd",
+                        side_effect=AssertionError("结构层冲突时不应渲染页面")):
+            self.store.import_folder(self.rev(), str(self.input))
+        item, = self.store.view()["invoices"]
+        self.assertFalse(item["verification"]["passed"])
+        self.assertTrue(item["verification"]["can_manual_confirm"])
+        self.assertFalse(selectable(item))
+        fields = {"number": "99999951", "code": "050001700111", "date": "2020-10-10", "amount": "318.00",
+                  "buyer_name": "科游迈利有限公司", "buyer_tax_id": "9150010807MGZHI002",
+                  "seller_name": "杭州融易算企业管理咨询有限公司", "note": ""}
+        self.store.review(self.rev(), item["id"], fields, confirm_manual=True)
+        confirmed = self.store.view()["invoices"][0]
+        self.assertTrue(confirmed["verification"]["passed"])
+        self.assertEqual(confirmed["verification"]["mode"], "manual")
+        self.assertTrue(selectable(confirmed))
+
+    def test_partial_metadata_conflict_on_later_page_is_detected(self):
+        custom = ('<ofd:CustomDatas>'
+                  '<ofd:CustomData Name="发票号码">99999951</ofd:CustomData>'
+                  '<ofd:CustomData Name="开票日期">2020年10月10日</ofd:CustomData>'
+                  "</ofd:CustomDatas>")
+        page0 = text_object("p0", 20, 10, "发票号码：99999951 开票日期：2020年10月10日")
+        page1 = text_object("p1", 20, 10, "发票号码：99999951 开票日期：2021年10月10日")
+        data = ofd_package(custom=custom, pages=((page0, ""), (page1, "")))
+        with mock.patch("invoice_workbench.extract.recognize_ofd",
+                        side_effect=AssertionError("邮件预筛不应渲染页面")):
+            evidence, deferred, ran_ocr = inspect_mail_document(data, ".ofd", allow_ocr=False)
+        self.assertFalse(deferred)
+        self.assertFalse(ran_ocr)
+        self.assertFalse(evidence.get("multiple_invoice_identifiers"))
+        self.assertIn(OFD_LAYER_CONFLICT_WARNING, evidence["warnings"])
+
+    def test_mail_ofd_conflict_is_not_silently_skipped_as_duplicate(self):
+        data = ofd_package(custom=FULL_CUSTOM, page=ofd_page_lines(amount="¥418.00"))
+        parsed = extract(data, ".ofd")
+        self.assertIn(OFD_LAYER_CONFLICT_WARNING, parsed["warnings"])
+        index = _ImportIndex([])
+        with mock.patch.object(self.store, "_mail_archive_target", return_value=(object(), True)):
+            evidence = self.store._mail_ofd_evidence(index, {}, data, "d" * 64, parsed)
+        self.assertNotIn("mail_ofd_skipped", evidence)
+        self.assertIn(OFD_LAYER_CONFLICT_WARNING, evidence["warnings"])
+
+
+class OfdPageBoundaryTests(unittest.TestCase):
+    def two_page_odf(self, *, template=""):
+        if template:
+            pages = ((text_object("v1", 80, 10, "99999951"), "1"),
+                     (text_object("v2", 80, 10, "99999952"), "1"))
+            return ofd_package(custom=FULL_CUSTOM, template=template, pages=pages, template_id="1")
+        pages = ((text_object("l1", 20, 10, "发票号码：") + text_object("v1", 80, 10, "99999951"), ""),
+                 (text_object("l2", 20, 10, "发票号码：") + text_object("v2", 80, 10, "99999952"), ""))
+        return ofd_package(custom=FULL_CUSTOM, pages=pages)
+
+    def test_pages_keep_independent_rows_and_surface_two_numbers(self):
+        data = ofd_package(custom=FULL_CUSTOM,
+                           pages=((text_object("l1", 20, 10, "发票号码：") + text_object("v1", 80, 10, "99999951"), ""),
+                                  (text_object("l2", 20, 10, "发票号码：") + text_object("v2", 80, 10, "99999952"), "")))
+        lines = [line for line in ofd_document(data)["text"].splitlines() if "发票号码" in line]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("99999951", lines[0])
+        self.assertNotIn("99999952", lines[0])
+        self.assertIn("99999952", lines[1])
+        with mock.patch("invoice_workbench.extract.recognize_ofd",
+                        side_effect=AssertionError("结构层完整时不应渲染页面")):
+            parsed = extract(data, ".ofd")
+        self.assertTrue(parsed["multiple_invoice_identifiers"])
+        self.assertIn(MULTIPLE_INVOICE_IDENTIFIERS_WARNING, parsed["warnings"])
+        result = verify_ofd(data, parsed)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["can_manual_confirm"])
+
+    def test_shared_template_label_aligns_with_each_page_and_detects_two_numbers(self):
+        template = text_object("lt", 20, 10, "发票号码：")
+        data = self.two_page_odf(template=template)
+        lines = [line for line in ofd_document(data)["text"].splitlines() if "发票号码" in line]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("99999951", lines[0])
+        self.assertIn("99999952", lines[1])
+        parsed = extract(data, ".ofd")
+        self.assertTrue(parsed["multiple_invoice_identifiers"])
+        self.assertFalse(verify_ofd(data, parsed)["can_manual_confirm"])
+
+    def test_absolute_and_relative_template_base_locations(self):
+        template = text_object("lt", 20, 10, "发票号码：")
+        for locator in ("/Doc_0/Tpls/Tpl_0/Content.xml", "./Tpls/Tpl_0/Content.xml"):
+            with self.subTest(locator=locator):
+                data = ofd_package(custom=FULL_CUSTOM, template=template,
+                                   page=text_object("v1", 80, 10, "99999951"),
+                                   page_template="1", template_pages=(("1", locator),))
+                text = ofd_document(data)["text"]
+                self.assertIn("发票号码", text)
+                self.assertIn("99999951", text)
+                parsed = extract(data, ".ofd")
+                self.assertEqual(parsed["warnings"], [])
+                self.assertTrue(verify_ofd(data, parsed)["passed"])
+
+    def test_each_page_uses_only_its_declared_template(self):
+        pages = ((text_object("v0", 80, 10, "99999951"), "1"),
+                 (text_object("v1", 80, 10, "050001700111"), "2"))
+        data = ofd_package(custom=FULL_CUSTOM,
+                           pages=pages,
+                           templates=(text_object("a", 20, 10, "发票号码："),
+                                      text_object("b", 20, 10, "发票代码：")),
+                           template_pages=(("1", "Tpls/Tpl_0/Content.xml"),
+                                           ("2", "Tpls/Tpl_1/Content.xml")))
+        lines = [line for line in ofd_document(data)["text"].splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("发票号码", lines[0])
+        self.assertIn("99999951", lines[0])
+        self.assertIn("发票代码", lines[1])
+        self.assertIn("050001700111", lines[1])
+
+    def test_page_without_template_reference_keeps_no_background_layer(self):
+        data = ofd_package(custom=FULL_CUSTOM, template=text_object("lt", 20, 10, "发票号码："),
+                           page=text_object("v1", 80, 10, "99999951"),
+                           template_pages=(("1", "Tpls/Tpl_0/Content.xml"),))
+        self.assertNotIn("发票号码", ofd_document(data)["text"])
+
+    def test_template_path_with_parent_segments_is_rejected(self):
+        data = ofd_package(custom=FULL_CUSTOM, template=text_object("lt", 20, 10, "发票号码："),
+                           page=text_object("v1", 80, 10, "99999951"), page_template="1",
+                           template_pages=(("1", "../Tpls/Tpl_0/Content.xml"),))
+        self.assertNotIn("发票号码", ofd_document(data)["text"])
+
+    def test_single_page_template_still_verifies(self):
+        data = ofd_package(custom=FULL_CUSTOM, template=text_object("lt", 20, 10, "发票号码："),
+                           page=text_object("v1", 80, 10, "99999951"),
+                           page_template="1", template_id="1")
+        with mock.patch("invoice_workbench.extract.recognize_ofd",
+                        side_effect=AssertionError("结构层完整时不应渲染页面")):
+            parsed = extract(data, ".ofd")
+        self.assertEqual(parsed["warnings"], [])
+        self.assertTrue(verify_ofd(data, parsed)["passed"])
 
 
 class SuspectDuplicateTests(StoreFixture, unittest.TestCase):

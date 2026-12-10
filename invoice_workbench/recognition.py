@@ -309,38 +309,161 @@ def _ofd_root(archive, name):
         return None
 
 
+def _ofd_natural_key(name):
+    """按 Page_0/Page_1/Page_10 的自然顺序排列包内路径。"""
+    return tuple((int(part), "") if part.isdigit() else (-1, part.lower())
+                 for part in re.split(r"(\d+)", name.replace("\\", "/")))
+
+
+def _ofd_directory(name):
+    """Content.xml 所属的 Doc_* 目录；模板与页面必须按文档分组。"""
+    parts = name.replace("\\", "/").split("/")
+    for index, part in enumerate(parts[:-1]):
+        if part.lower() in {"pages", "tpls"}:
+            return "/".join(parts[:index])
+    return ""
+
+
+def _ofd_match_name(names, wanted):
+    wanted = wanted.replace("\\", "/").lstrip("/").lower()
+    for name in names:
+        if name.replace("\\", "/").lstrip("/").lower() == wanted:
+            return name
+    return None
+
+
+def _ofd_text_file(archive, name):
+    """解析单个 Content.xml：ObjectID 文本、版面单元格与模板引用。"""
+    root = _ofd_root(archive, name)
+    if root is None:
+        return {}, [], ()
+    texts, cells, seen, templates = {}, [], set(), []
+    for node in root.iter():
+        local = _ofd_local(node.tag)
+        if local == "template":
+            if identity := node.get("TemplateID"):
+                templates.append(identity)
+            continue
+        if local != "textobject":
+            continue
+        text = "".join(child.text or "" for child in node.iter() if _ofd_local(child.tag) == "textcode")
+        text = re.sub(r"\s+", "", text)
+        if not text:
+            continue
+        if identity := node.get("ID"):
+            texts.setdefault(identity, text)
+        boundary = (node.get("Boundary") or "").split()
+        if len(boundary) < 4:
+            continue
+        try:
+            left, top, _, height = (float(value) for value in boundary[:4])
+        except ValueError:
+            continue
+        key = (round(left, 2), round(top, 2), text)
+        if key in seen:
+            continue
+        seen.add(key)
+        cells.append((top + height / 2, left, max(height, 1.0), 1.0, text))
+    return texts, cells, tuple(templates)
+
+
+def _ofd_locator(directory, base):
+    """规范化 TemplatePage BaseLoc：包根路径、./ 相对路径与越界路径。"""
+    base = (base or "").replace("\\", "/").strip()
+    if not base:
+        return ""
+    absolute = base.startswith("/")
+    parts = [part for part in base.split("/") if part not in {"", "."}]
+    if not parts or any(part == ".." for part in parts):
+        return ""
+    relative = "/".join(parts)
+    if absolute:
+        # "/Doc_0/Tpls/..." 已相对包根，不能再拼接当前文档目录。
+        return relative
+    if not directory or relative == directory or relative.startswith(f"{directory}/"):
+        # 部分生成器把含文档目录的路径也当作相对路径，避免重复拼接 Doc_*。
+        return relative
+    return f"{directory}/{relative}"
+
+
+def _ofd_template_pages(archive, directory):
+    """Document.xml 的 TemplatePage ID 到模板 Content.xml 路径。"""
+    names = archive.namelist()
+    wanted = f"{directory}/Document.xml" if directory else "Document.xml"
+    name = _ofd_match_name(names, wanted)
+    root = _ofd_root(archive, name) if name else None
+    if root is None:
+        return {}
+    mapping = {}
+    for node in root.iter():
+        if _ofd_local(node.tag) != "templatepage":
+            continue
+        identity = node.get("ID")
+        base = (node.get("BaseLoc") or "").strip()
+        if not identity or not base:
+            continue
+        relative = _ofd_locator(directory, base)
+        if relative and (actual := _ofd_match_name(names, relative)):
+            mapping[identity] = actual
+    return mapping
+
+
+def _ofd_unique_cells(cells):
+    unique, seen = [], set()
+    for cell in cells:
+        top, left, _, _, text = cell
+        key = (round(left, 2), round(top, 2), text)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(cell)
+    return unique
+
+
 def _ofd_content(archive):
-    """页面/模板 Content.xml 的文本对象：ObjectID 到文本的映射与版面单元格。"""
-    texts, cells, seen = {}, [], set()
-    for name in archive.namelist():
+    """按文档与页面组装内容：ObjectID 文本映射与逐页渲染的文字层。
+
+    模板（Tpls）是页面背景层，必须与引用它的页面坐标合并渲染；不能把模板当作
+    独立页面，否则标签与数值会被拆到不同行。页面级去重避免共享模板标签被丢弃。
+    """
+    names = archive.namelist()
+    groups, parsed, texts = {}, {}, {}
+    for name in names:
         lowered = name.lower()
         if not lowered.endswith("content.xml") or ("/pages/" not in lowered and "/tpls/" not in lowered):
             continue
-        root = _ofd_root(archive, name)
-        if root is None:
-            continue
-        for node in root.iter():
-            if _ofd_local(node.tag) != "textobject":
-                continue
-            text = "".join(child.text or "" for child in node.iter() if _ofd_local(child.tag) == "textcode")
-            text = re.sub(r"\s+", "", text)
-            if not text:
-                continue
-            if identity := node.get("ID"):
-                texts.setdefault(identity, text)
-            boundary = (node.get("Boundary") or "").split()
-            if len(boundary) < 4:
-                continue
-            try:
-                left, top, _, height = (float(value) for value in boundary[:4])
-            except ValueError:
-                continue
-            key = (round(left, 2), round(top, 2), text)
-            if key in seen:
-                continue
-            seen.add(key)
-            cells.append((top + height / 2, left, max(height, 1.0), 1.0, text))
-    return texts, cells
+        file_texts, cells, templates = _ofd_text_file(archive, name)
+        for identity, text in file_texts.items():
+            texts.setdefault(identity, text)
+        parsed[name] = (cells, templates)
+        group = groups.setdefault(_ofd_directory(name), {"pages": [], "tpls": []})
+        group["pages" if "/pages/" in lowered else "tpls"].append(name)
+    page_texts = []
+    for directory in sorted(groups, key=_ofd_natural_key):
+        group = groups[directory]
+        templates = {name: parsed[name][0] for name in group["tpls"]}
+        mapping = _ofd_template_pages(archive, directory) if templates else {}
+        if pages := sorted(group["pages"], key=_ofd_natural_key):
+            for page in pages:
+                cells, references = parsed[page]
+                merged, used = list(cells), set()
+                for identity in references:
+                    if (name := mapping.get(identity)) in templates:
+                        merged.extend(templates[name])
+                        used.add(name)
+                if not used and not mapping and not references and templates:
+                    # 仅精简/合成 OFD（未声明任何模板引用与 TemplatePage）才兜底叠加模板；
+                    # 已声明 TemplatePage 的文档里刻意无模板的页面必须保持无背景层。
+                    for name in sorted(templates, key=_ofd_natural_key):
+                        merged.extend(templates[name])
+                page_texts.append(_text_lines(_ofd_unique_cells(merged), 0))
+        elif templates:
+            # 只有模板层的归档兜底渲染模板文字。
+            merged = []
+            for name in sorted(templates, key=_ofd_natural_key):
+                merged.extend(templates[name])
+            page_texts.append(_text_lines(_ofd_unique_cells(merged), 0))
+    return texts, page_texts
 
 
 def _ofd_custom_data(archive):
@@ -413,12 +536,12 @@ def _ofd_attachments(archive):
 
 
 def ofd_document(data):
-    """毫秒级解析 OFD 包：结构化字段、文字层与版面文本，不启动 Java 渲染。"""
+    """毫秒级解析 OFD 包：结构化字段、文字层与按页版面文本，不启动 Java 渲染。"""
     _validate_ofd(data)
     with ZipFile(BytesIO(data)) as archive:
-        texts, cells = _ofd_content(archive)
+        texts, pages = _ofd_content(archive)
         return {"custom": _ofd_custom_data(archive), "tags": _ofd_tag_values(archive, texts),
-                "attachments": _ofd_attachments(archive), "text": _text_lines(cells, 0)}
+                "attachments": _ofd_attachments(archive), "text": "\n".join(pages), "pages": pages}
 
 
 def _process_ofd(data):

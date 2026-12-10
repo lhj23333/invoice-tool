@@ -868,11 +868,29 @@ def _ofd_result(document):
     return result
 
 
+def _ofd_page_layer(evidence, pages):
+    """逐页解析页面文字层，返回字段冲突与不可忽略的文字层告警。"""
+    conflicts, warnings = [], []
+    for page in pages:
+        parsed = from_text(page)
+        for warning in parsed.get("warnings", ()):
+            if warning != MULTIPLE_INVOICE_IDENTIFIERS_WARNING and warning not in warnings:
+                warnings.append(warning)
+        for field in OCR_FIELDS:
+            if (evidence.get(field) and parsed.get(field)
+                    and comparable(field, evidence[field]) != comparable(field, parsed[field])
+                    and field not in conflicts):
+                conflicts.append(field)
+    return conflicts, warnings
+
+
 def _ofd_evidence(data, *, render):
     document = ofd_document(data)
     structured = _ofd_result(document)
     text = document["text"]
     layer_warnings = list(structured["warnings"])
+    # 单页 OFD 的完整文本与页面文本相同，去重后只解析一次。
+    pages = dict.fromkeys(([text] if text else []) + list(document.get("pages") or ()))
     if has_required_fields(structured) and not layer_warnings:
         # 结构层完整时仍扫描页面文字：元数据只记录一张票时，页面文本仍可能包含多张发票。
         numbers, codes = invoice_identifiers(text or "")
@@ -881,6 +899,14 @@ def _ofd_evidence(data, *, render):
         if structured.get("code"):
             codes = [structured["code"], *codes]
         check_invoice_identifiers(structured, numbers, codes)
+        # 元数据可能声明了与页面文字层相反的金额/日期/抬头；先比对完整文字层，
+        # 再逐页比对，避免第 1 页匹配、后续页字段冲突时漏检。
+        conflicts, page_warnings = _ofd_page_layer(structured, pages)
+        for warning in page_warnings:
+            if warning not in structured["warnings"]:
+                structured["warnings"].append(warning)
+        if conflicts and OFD_LAYER_CONFLICT_WARNING not in structured["warnings"]:
+            structured["warnings"].append(OFD_LAYER_CONFLICT_WARNING)
         # 文字层保留发票标题等上下文，供邮件筛选与详情展示；字段仍以结构层为准。
         structured.update(raw_text=(text or structured.get("raw_text") or "")[:RAW_TEXT_LIMIT],
                           method="OFD 结构提取", recognition_version=EVIDENCE_VERSION)
@@ -889,6 +915,13 @@ def _ofd_evidence(data, *, render):
     conflicts = [field for field in OCR_FIELDS
                  if structured.get(field) and parsed.get(field)
                  and comparable(field, structured[field]) != comparable(field, parsed[field])]
+    # 部分元数据（缺必需字段或自带异常）也要逐页检查字段冲突与页面告警；
+    # 完整文字层已解析过，只再解析各单独页面，避免同一页重复执行 from_text()。
+    page_conflicts, page_warnings = _ofd_page_layer(structured, [page for page in pages if page != text])
+    conflicts = list(dict.fromkeys([*conflicts, *page_conflicts]))
+    for warning in page_warnings:
+        if warning not in parsed["warnings"]:
+            parsed["warnings"].append(warning)
     if not conflicts:
         for field in OCR_FIELDS:
             if structured.get(field) and not parsed.get(field):
@@ -899,9 +932,13 @@ def _ofd_evidence(data, *, render):
         parsed.update(raw_text=text[:RAW_TEXT_LIMIT], method="OFD 文字提取", recognition_version=EVIDENCE_VERSION)
         return parsed
     if not render:
+        # 邮件预筛不渲染页面，但冲突告警必须保留，避免被当作无异常重复件。
+        if conflicts and OFD_LAYER_CONFLICT_WARNING not in parsed["warnings"]:
+            parsed["warnings"].append(OFD_LAYER_CONFLICT_WARNING)
         return parsed
-    # 结构层与文字层都无法确认全部字段时才渲染页面做本地识别。
+    # 结构层与文字层都无法确认全部字段时才渲染页面做本地识别；文字层告警仍需保留。
     warnings = [OFD_LAYER_CONFLICT_WARNING] if conflicts else []
+    warnings = list(dict.fromkeys([*warnings, *page_warnings]))
     return from_recognition(recognize_ofd(data), "OFD 本地识别", warnings)
 
 

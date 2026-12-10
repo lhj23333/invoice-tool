@@ -24,6 +24,7 @@ from .extract import (MAX_BYTES, MAX_MESSAGE_BYTES, MULTIPLE_INVOICE_IDENTIFIERS
                       SUSPECT_DUPLICATE_WARNING, eml_attachments, extract, file_format, has_invoice_content,
                       has_invoice_title, has_required_fields, inspect_mail_document)
 from .filesystem import check_delete_access, is_directory_link
+from .mail import CollectionCancelled
 from .session import WriterGuard, process_running
 from .verification import (FIELDS, TITLES, comparable, manual_confirmation, manual_verified, original_evidence,
                            same_field, verify_record)
@@ -238,6 +239,8 @@ class Store:
         self.lock_id = uid()
         self.mutex = threading.RLock()
         self.closed = False
+        # 本次邮件归档事务新建的文件；取消时只回删这些文件，绝不触碰既有原件。
+        self._transaction_created = None
         self.guard = WriterGuard(self.root / ".invoice-writer.lock")
         try:
             if self.lock_path.exists():
@@ -568,12 +571,22 @@ class Store:
             return self._library_path(self.library, file["path"])
         return self._object_path(file["path"])
 
-    @staticmethod
-    def _write_original(destination, data):
+    def _write_original(self, destination, data):
         with destination.open("xb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if self._transaction_created is not None:
+            self._transaction_created.append(destination)
+
+    @staticmethod
+    def _discard_created_files(paths):
+        """回滚被取消的邮件事务：只删除本次新建的文件。"""
+        for path in reversed(paths):
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     def _ensure_original(self, destination: Path, data: bytes, digest: str):
         if destination.exists():
@@ -1131,7 +1144,9 @@ class Store:
         if text is None:
             text = inspect_mail_document(payload, ".ofd", allow_ocr=True)[0]
         expected = identity(text)
-        if expected and not text.get("multiple_invoice_identifiers") and has_required_fields(text):
+        # 文字层已带冲突/金额告警时不能按“无异常重复件”跳过，否则告警会被静默吞掉。
+        if (expected and not text.get("multiple_invoice_identifiers") and has_required_fields(text)
+                and not text.get("warnings")):
             _, usable = self._mail_archive_target(index, expected)
             if usable:
                 # 同封邮件已有合格 PDF：OFD 不再跑 OCR，直接按重复处理。
@@ -1150,39 +1165,71 @@ class Store:
             observed = {**observed, "number": text["number"], "code": text["code"]}
         return {**observed, "mail_invoice_title": has_invoice_title(text)}
 
-    def _import_mail_files(self, index, report, rows, progress=None, *, local_eml=None):
+    def _import_mail_files(self, index, report, rows, progress=None, *, local_eml=None, cancelled=None):
         first = len(report["items"])
         positions = []
         ordered = sorted(enumerate(rows), key=lambda entry: MAIL_FILE_PRIORITY.get(_mail_file_suffix(entry[1]), 0))
         for number, (position, row) in enumerate(ordered, 1):
+            if cancelled is not None and cancelled.is_set():
+                raise CollectionCancelled()
             if progress:
                 progress(f"正在核验邮件文件 {number} / {len(rows)}…")
+                # 归档进度回调中用户可能已经取消，不能继续提交后续文件。
+                if cancelled is not None and cancelled.is_set():
+                    raise CollectionCancelled()
             previous = len(report["items"])
             self._import_mail_row(index, report, row, local_eml=local_eml)
             if len(report["items"]) > previous:
                 positions.append(position)
         report["items"][first:] = [entry for _, entry in sorted(zip(positions, report["items"][first:], strict=True))]
 
-    def import_mail(self, revision, source, scanned, rows, progress=None, *, screening=None, checkpoint=None):
+    def import_mail(self, revision, source, scanned, rows, progress=None, *, screening=None, checkpoint=None,
+                    cancelled=None):
         result = self._import_report("mail", source, scanned)
         started = perf_counter()
         if screening is not None:
             result["mail_screening"] = dict(screening)
         if not rows and not scanned:
             return result
-        with self.change(revision):
-            if rows:
-                has_candidates = any(row.get("payload") and not (row.get("error") or row.get("mail_review")) for row in rows)
-                index = _ImportIndex(self.data["invoices"] if has_candidates else ())
-                self._import_mail_files(index, result, rows, progress)
-                self._complete_mail_reviews(index, result)
-            if screening is not None:
-                recorded = {row["imap_uid"] for row in result["items"] if row.get("received") and row.get("imap_uid")}
-                result["mail_screening"]["filtered"] = scanned - len(recorded)
-                result["mail_screening"]["archive_seconds"] = round(perf_counter() - started, 2)
-            if checkpoint is not None and checkpoint.get("uidvalidity"):
-                self._store_mail_checkpoint(checkpoint, result)
-            self._save_import_report(result)
+        # 无锁快速取消检查：排队等待写入锁前即可退出。
+        if cancelled is not None and cancelled.is_set():
+            raise CollectionCancelled()
+        with self.mutex:
+            created = []
+            self._transaction_created = created
+            try:
+                with self.change(revision):
+                    # 取消可能发生在等待写入锁期间，进入事务后必须再次确认。
+                    if cancelled is not None and cancelled.is_set():
+                        raise CollectionCancelled()
+                    if rows:
+                        has_candidates = any(row.get("payload") and not (row.get("error") or row.get("mail_review"))
+                                             for row in rows)
+                        index = _ImportIndex(self.data["invoices"] if has_candidates else ())
+                        self._import_mail_files(index, result, rows, progress, cancelled=cancelled)
+                        if cancelled is not None and cancelled.is_set():
+                            raise CollectionCancelled()
+                        self._complete_mail_reviews(index, result)
+                    if screening is not None:
+                        recorded = {row["imap_uid"] for row in result["items"]
+                                    if row.get("received") and row.get("imap_uid")}
+                        result["mail_screening"]["filtered"] = scanned - len(recorded)
+                        result["mail_screening"]["archive_seconds"] = round(perf_counter() - started, 2)
+                    if checkpoint is not None and checkpoint.get("uidvalidity"):
+                        self._store_mail_checkpoint(checkpoint, result)
+                    if cancelled is not None and cancelled.is_set():
+                        raise CollectionCancelled()
+                    self._save_import_report(result)
+                    # 退出事务即 _save() 提交；在最后一刻再确认一次取消。
+                    if cancelled is not None and cancelled.is_set():
+                        raise CollectionCancelled()
+            except Exception:
+                # change() 已回滚内存数据；任何回滚异常都要清理本次新建的文件，
+                # 只删除本事务写入的路径，事务前已存在的原件不会被触碰。
+                self._discard_created_files(created)
+                raise
+            finally:
+                self._transaction_created = None
         self._release_review_files()
         return result
 

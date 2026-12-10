@@ -16,7 +16,7 @@ from .domain import UserError, yuan
 from .filesystem import is_directory_link
 from .import_dialogs import ImportDialog, ImportHistory, LOCAL_MODE, MAIL_MODE, MailCredentialDialog, import_summary
 from .labels import INVOICE_IMPORT_GUIDE, INVOICE_STATUS, SETTINGS_HINT, selectable, state_label
-from .mail import IMAPMailbox, domain_list, mailbox_profile
+from .mail import CollectionCancelled, IMAPMailbox, domain_list, mailbox_profile
 from .outlook_auth import OUTLOOK_IMAP_HOST, OutlookOAuth, configured_client_id, validate_client_id
 from .preview import PreviewPane
 from .selection import SelectionDialog
@@ -162,6 +162,8 @@ class Workbench(tk.Tk):
         self.invoices_by_id = {}
         self.busy = False
         self.task_cancelled = None
+        # 延迟同步：取消后仍有迟到事件或后台已提交时，等界面空闲再按 revision 复核。
+        self._pending_sync = False
         self.events = queue.Queue()
         self.next_task_id = 0
         self.active_task_id = None
@@ -1370,12 +1372,19 @@ class Workbench(tk.Tk):
         def run():
             try:
                 result = work()
-                if cancelled is None or not cancelled.is_set():
-                    self.events.put((task_id, "done", (result, done)))
+            except CollectionCancelled:
+                # 取消是用户主动操作，不记录为失败；事务已由 store 回滚。
+                return
             except Exception as exc:
                 if cancelled is None or not cancelled.is_set():
                     logging.exception("Operation failed: %s", description)
                     self.events.put((task_id, "error", (exc, failed)))
+                return
+            if cancelled is None or not cancelled.is_set():
+                self.events.put((task_id, "done", (result, done)))
+            else:
+                # 极端竞态：后台在取消置位前完成了提交。通知主线程按 revision 复核快照。
+                self.events.put((task_id, "sync", None))
         threading.Thread(target=run, daemon=True).start()
 
     def finish_task(self):
@@ -1399,11 +1408,31 @@ class Workbench(tk.Tk):
         if self.import_dialog is not None:
             self.import_dialog.update_mail()
 
+    def _sync_after_cancel(self):
+        """后台在取消前的最后瞬间完成提交时，仅刷新确实落后的快照。"""
+        if self.busy or self.store is None or self.task_cancelled is not None:
+            return
+        with self.store.mutex:
+            try:
+                revision = self.store.data["revision"]
+            except (AttributeError, KeyError):
+                self._pending_sync = False
+                return
+        self._pending_sync = False
+        if revision > self.snapshot.get("revision", -1):
+            self.reload()
+
     def _poll(self):
         try:
             while True:
                 task_id, kind, payload = self.events.get_nowait()
+                if kind == "sync":
+                    self._pending_sync = True
+                    continue
                 if task_id != self.active_task_id:
+                    # 已入队的 done 可能来自刚被取消的任务；它的提交仍需同步到界面。
+                    if kind == "done":
+                        self._pending_sync = True
                     continue
                 if kind == "progress":
                     self.status_text.set(payload)
@@ -1440,6 +1469,8 @@ class Workbench(tk.Tk):
                         callback(result)
         except queue.Empty:
             pass
+        if self._pending_sync and not self.busy:
+            self._sync_after_cancel()
         self.poll_id = self.after(100, self._poll)
 
     def import_directory(self):
