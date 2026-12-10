@@ -17,9 +17,15 @@ __pycache__/
 /demo-data/
 /local-settings.json
 
+# Local benchmark datasets and reports
+/benchmarks/
+
 # Development output
 /.test-*/
 /.test-*.json
 /.pytest_cache/
 /startup-error.log
 /test-results.txt
+
+# CodeBuddy local configuration
+/.codebuddy/
