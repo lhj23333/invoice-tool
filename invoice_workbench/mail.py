@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from html.parser import HTMLParser
 from http.client import HTTPSConnection, HTTPException
+from io import BytesIO
 from ipaddress import ip_address
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ from ssl import SSLCertVerificationError, create_default_context
 from time import monotonic
 import unicodedata
 from urllib.parse import quote, unquote, urljoin, urlsplit
+from zipfile import BadZipFile, ZipFile
 
 from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError, ProtocolError
@@ -40,7 +42,7 @@ DEEP_PREVIEW_BYTES = 512 * 1024
 LARGE_MAIL_BYTES = 5 * 1024 * 1024
 CONNECT_TIMEOUT = 6.0  # 单个 IP 的 TCP + TLS 建连上限，读取超时仍为 15s
 CONNECT_BUDGET = 15.0  # 单次多 IP 回退的累计建连预算
-MAIL_SCREENING_VERSION = 1
+MAIL_SCREENING_VERSION = 2
 SCREEN_CACHE_SIZE = 1024
 MAX_FORWARDED_BYTES = MAX_BYTES * 2
 INVOICE_HINT = re.compile(r"[发發]\s*票|\binvoices?\b", re.I)
@@ -51,6 +53,12 @@ INVOICE_GUIDANCE = re.compile(
 )
 DELIVERY_HINT = re.compile(r"已开具|已发送|附件|附上|随附|请查收|请查阅|下载|查看|获取|"
                            r"attached|attachment|enclosed|issued|download|view", re.I)
+FORMAT_LINK_HINT = re.compile(r"(?<![A-Za-z])(?:pdf|ofd|xml)(?![A-Za-z])|版式文件|电子票据|下载(?:原件|文件|电子)", re.I)
+CLICK_DOWNLOAD_LABELS = {"点击这里", "点击此处", "点击下载", "立即下载", "click here", "download"}
+PART_PRIORITY = {".pdf": 0, ".ofd": 1, ".png": 2, ".jpg": 2, ".jpeg": 2, ".xml": 3}
+NON_INVOICE_OCR_WARNINGS = {
+    "本地识别未能确认全部必需字段，请核对原件或补充可识别的同票文件。",
+}
 IRRELEVANT_LINK = re.compile(r"退订|隐私|帮助|指南|常见问题|流程|操作说明|"
                              r"unsubscribe|privacy|help|guide|faq|\b(?:procedures?|instructions?)\b", re.I)
 # 订单、物流等导航链接即使所在段落提到“发票/下载”也不是发票下载地址。
@@ -213,11 +221,47 @@ def _find_link(url, label, nearby, subject):
     # 链接自身的锚文本、title 或文件名带发票特征时才直接采用。
     if _invoice_hint(label) or _invoice_hint(filename):
         return True
-    # 仅凭上下文还不够：还要有受支持的文件扩展名，或明确的“点击这里”类下载措辞。
+    # 仅凭上下文还不够：还要有受支持的文件扩展名、明确的格式下载词，或“点击这里/点击下载”类措辞。
     if not (_invoice_hint(nearby) or _invoice_hint(subject)):
         return False
     return (suffix in SUPPORTED
-            or (_delivery_hint(nearby) and label.casefold() in {"点击这里", "点击此处", "click here"}))
+            or bool(FORMAT_LINK_HINT.search(label))
+            or (_delivery_hint(nearby) and label.casefold() in CLICK_DOWNLOAD_LABELS))
+
+
+def _sniff_suffix(data: bytes) -> str:
+    """当下载响应缺少有效扩展名与 MIME 时，根据文件头魔数识别支持的发票格式。"""
+    if data.startswith(b"%PDF-"):
+        return ".pdf"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"PK\x03\x04"):
+        try:
+            with ZipFile(BytesIO(data)) as archive:
+                if any(entry.strip("/").casefold() == "ofd.xml" for entry in archive.namelist()):
+                    return ".ofd"
+        except BadZipFile:
+            return ""
+        return ""
+    stripped = data.lstrip()
+    if stripped.startswith(b"<?xml") or (
+        stripped.startswith(b"<") and not stripped[:200].lower().startswith((b"<!doctype html", b"<html"))
+    ):
+        return ".xml"
+    return ""
+
+
+def _link_priority(url: str, label: str) -> int:
+    hint = f"{unquote(url)} {label}".lower()
+    if ".pdf" in hint or re.search(r"(?:^|[^a-z])pdf(?:[^a-z]|$)", hint):
+        return 0
+    if ".ofd" in hint or re.search(r"(?:^|[^a-z])ofd(?:[^a-z]|$)", hint):
+        return 2
+    if ".xml" in hint or re.search(r"(?:^|[^a-z])xml(?:[^a-z]|$)", hint):
+        return 3
+    return 1
 
 
 class InvoiceLinks(HTMLParser):
@@ -345,12 +389,14 @@ def download_invoice(url, blocked):
                     disposition = Message()
                     disposition["Content-Disposition"] = response.getheader("Content-Disposition", "")
                     name = _filename(disposition.get_filename() or unquote(parts.path.rsplit("/", 1)[-1]))
+                    data = _read(response, MAX_BYTES)
                     if not any(name.lower().endswith(ext) for ext in SUPPORTED):
-                        suffix = MIME_SUFFIX.get(content_type)
+                        suffix = MIME_SUFFIX.get(content_type) or _sniff_suffix(data)
                         if not suffix:
                             raise UserError("链接未返回支持的发票文件，请打开原邮件处理。")
-                        name = "发票" + suffix
-                    return name, _read(response, MAX_BYTES)
+                        stem = Path(name).stem if name else ""
+                        name = (stem or "发票") + suffix
+                    return name, data
         except (OSError, HTTPException) as exc:
             raise UserError("下载连接失败，请重试或打开原邮件。") from exc
         finally:
@@ -717,7 +763,7 @@ def _stage_mail_file(data, name, row, staging, digest, *, evidence=None, hinted=
 
 
 def _screen_file(data, name, row, staging, stats, cache, *, allow_ocr, hinted,
-                 image_context=False, image_ocr=True):
+                 image_context=False, image_ocr=True, file_hint=False):
     suffix = Path(name).suffix.lower()
     digest = sha256(data).hexdigest()
     key = digest, suffix
@@ -752,6 +798,10 @@ def _screen_file(data, name, row, staging, stats, cache, *, allow_ocr, hinted,
             if qr and image_context:
                 row["mail_review"] = "发票交付内容含二维码，请人工查看。"
             elif hinted and evidence.get("warnings"):
+                # 普通非发票附件（如行程单）在触发 OCR 后若仅缺必需字段且无发票文件名特征，静默跳过。
+                warnings = set(evidence["warnings"])
+                if not file_hint and suffix == ".pdf" and warnings <= NON_INVOICE_OCR_WARNINGS:
+                    return False
                 row["error"] = "附件未识别出发票内容。" + " ".join(evidence["warnings"])
                 return True
             else:
@@ -834,7 +884,8 @@ def _collect_message(client, message, response, limit, blocked, staging, stats, 
     invoice_mail = _invoice_hint(subjects) or delivery or bool(links)
     has_document = any(part.suffix in SUPPORTED - IMAGE_SUFFIXES for part, _ in candidates)
     examined = False
-    for position, (part, mime) in enumerate(candidates):
+    ordered_candidates = sorted(enumerate(candidates), key=lambda entry: PART_PRIORITY.get(entry[1][0].suffix, 9))
+    for position, (part, mime) in ordered_candidates:
         suffix = part.suffix
         if suffix not in SUPPORTED:
             continue
@@ -866,7 +917,7 @@ def _collect_message(client, message, response, limit, blocked, staging, stats, 
             if progress:
                 progress("正在识别候选附件…")
             if _screen_file(data, name, row, staging, stats, cache, allow_ocr=allow_ocr, hinted=hinted,
-                            image_context=image_context, image_ocr=image_ocr):
+                            image_context=image_context, image_ocr=image_ocr, file_hint=file_hint):
                 notes.append(row)
         except UserError as exc:
             if (file_hint and delivery and suffix == ".pdf" and data and len(data) <= MAX_BYTES
@@ -878,7 +929,8 @@ def _collect_message(client, message, response, limit, blocked, staging, stats, 
                 notes.append({**row, "error": str(exc)})
             elif not deep_scan:
                 stats["deferred"] += 1
-    for link, label in links.items():
+    ordered_links = sorted(links.items(), key=lambda entry: _link_priority(entry[0], entry[1]))
+    for link, label in ordered_links:
         if _cancelled(cancelled):
             raise CollectionCancelled()
         examined = True
@@ -890,7 +942,8 @@ def _collect_message(client, message, response, limit, blocked, staging, stats, 
             stats["attachment_bytes"] += len(data)
             if progress:
                 progress("正在识别链接文件…")
-            if _screen_file(data, name, row, staging, stats, cache, allow_ocr=True, hinted=True, image_context=True):
+            if _screen_file(data, name, row, staging, stats, cache, allow_ocr=True, hinted=True,
+                            image_context=True, file_hint=True):
                 notes.append(row)
             else:
                 notes.append({**row, "mail_review": "链接文件未识别出发票内容，请核对原邮件。"})

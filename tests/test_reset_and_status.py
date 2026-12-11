@@ -211,6 +211,12 @@ class ResetAndStatusGuiTests(unittest.TestCase):
         self.app.search.set("原有搜索")
         source = {p.name: p.read_bytes() for p in (self.root / "source").iterdir()}
         workspace = store.root
+        original = store.original(store.invoice(invoice_id)["files"][0])
+        orphan = original.with_name("未归档.xml")
+        orphan.write_bytes(original.read_bytes())
+        self.app.check_library_health()
+        self.wait_task()
+        self.assertEqual(str(self.app.health_cleanup_button.cget("state")), "normal")
         self.answer_dialog(self.app.reset_button.invoke, "恢复初始化", 6)
         self.wait_task()
         self.assertEqual(store.root, workspace)
@@ -224,6 +230,9 @@ class ResetAndStatusGuiTests(unittest.TestCase):
         self.assertEqual(self.app.search.get(), "")
         self.assertEqual(self.app.filter.get(), "全部")
         self.assertEqual(self.app.stats[0].get(), "0")
+        self.assertEqual(str(self.app.health_cleanup_button.cget("state")), "disabled")
+        self.assertTrue(original.is_file())
+        self.assertTrue(orphan.is_file())
         self.assertIsNone(self.app.current_id)
         self.assertFalse(self.app.dirty)
         expected = {"data_directory": str(workspace)}

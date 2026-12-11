@@ -1,5 +1,6 @@
 from .domain import UserError, comparable, validate_invoice, yuan
-from .extract import MULTIPLE_INVOICE_IDENTIFIERS_WARNING, REQUIRED_FIELDS, extract
+from .extract import (MULTIPLE_INVOICE_IDENTIFIERS_WARNING, REQUIRED_FIELDS, SUSPECT_DUPLICATE_WARNING,
+                      extract, file_format, has_invoice_title)
 from .recognition import EVIDENCE_VERSION
 
 
@@ -98,6 +99,9 @@ def verify_record(item, read_original, *, cache=None):
         for warning in warnings:
             message = f"{file['name']}：{warning}"
             (hard if warning == MULTIPLE_INVOICE_IDENTIFIERS_WARNING else soft).append(message)
+        if (item.get("mail_ofd_reference") and file_format(file.get("path", file["name"])) == ".pdf"
+                and not (parsed.get("mail_invoice_title") or has_invoice_title(parsed))):
+            soft.append(f"{file['name']}：原件缺少可确认的发票标题。")
         for field in FIELDS:
             value = parsed.get(field)
             if value:
@@ -141,6 +145,8 @@ def verify_record(item, read_original, *, cache=None):
             soft.append(f"原件无法验证{TITLES[field]}。")
     if item.get("ocr_unconfirmed"):
         soft.append("原件的本地识别尚未确认，请重新识别或补充同票原件。")
+    if SUSPECT_DUPLICATE_WARNING in item.get("warnings", ()):
+        soft.append(SUSPECT_DUPLICATE_WARNING)
 
     auto_issues = list(dict.fromkeys([*hard, *soft]))
     if not auto_issues:
