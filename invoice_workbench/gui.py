@@ -4,8 +4,10 @@ import argparse
 from datetime import datetime
 import json
 import logging
+import os
 from pathlib import Path
 import queue
+import subprocess
 from tempfile import NamedTemporaryFile
 import threading
 import tkinter as tk
@@ -13,23 +15,25 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
 from .domain import UserError, yuan
+from .extract import SUPPORTED
 from .filesystem import is_directory_link
 from .import_dialogs import ImportDialog, ImportHistory, LOCAL_MODE, MAIL_MODE, MailCredentialDialog, import_summary
-from .labels import INVOICE_IMPORT_GUIDE, INVOICE_STATUS, SETTINGS_HINT, selectable, state_label
+from .labels import INVOICE_IMPORT_GUIDE, INVOICE_STATUS, SETTINGS_HINT, primary_format_label, selectable, state_label
 from .mail import CollectionCancelled, IMAPMailbox, domain_list, mailbox_profile
 from .outlook_auth import OUTLOOK_IMAP_HOST, OutlookOAuth, configured_client_id, validate_client_id
 from .preview import PreviewPane
 from .selection import SelectionDialog
 from .store import ARCHIVE_DIRECTORIES, INVOICE_INDEX, OCCUPIED_STATUSES, WORKSPACE_DATABASE, Store
 from .theme import COLORS, FONT, MONO, Theme, enable_dpi_awareness, fit_window, wrap_label
-from .widgets import (CollapsibleSection, ScrollableFrame, SegmentedControl, SegmentedPages,
-                      StatusPill, hover_rows, table_scrollers)
+from .widgets import (ActivityBar, CollapsibleSection, PopoverMenu, ScrollableFrame, SegmentedControl,
+                      SegmentedPages, StatusPill, hover_rows, table_scrollers)
 from .workflow import contains_invoices, import_directory, import_mailbox, remove_duplicate_files
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_WIDTH = 780
 GENERAL_SETTINGS, MAIL_SETTINGS, SYSTEM_SETTINGS = "常规与存储", "邮箱收票", "系统与重置"
 MAIL_SETTINGS_HINT = "保存后，在「导入发票」中连接邮箱。"
+LIBRARY_HEALTH_HINT = "可检查原件文件是否缺失，并永久清理工作区 objects/ 中无引用的冗余文件。"
 MAIL_PROVIDER_NAMES = {
     "imap.qq.com": "QQ 邮箱",
     "imap.163.com": "网易 163 邮箱",
@@ -250,21 +254,21 @@ class Workbench(tk.Tk):
         separator.grid(row=3, column=0, sticky="ew", pady=(medium, 0))
         footer = ttk.Frame(main)
         footer.grid(row=4, column=0, sticky="ew", pady=(small, 0))
-        footer.columnconfigure(0, weight=1)
-        footer.rowconfigure(0, minsize=p(28))
+        footer.columnconfigure(1, weight=1)
+        footer.rowconfigure(0, minsize=p(30))
+        self.task_pill = StatusPill(footer, tone="info")
+        self.task_pill.grid(row=0, column=0, padx=(0, small))
         self.status_text = tk.StringVar(self, value="打开资料库…")
         self.status_label = ttk.Label(footer, textvariable=self.status_text, style="Hint.TLabel", width=1)
-        self.status_label.grid(row=0, column=0, sticky="ew")
+        self.status_label.grid(row=0, column=1, sticky="ew")
         wrap_label(self.status_label)
-        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=p(56))
-        self.progress.grid(row=0, column=1, padx=(small, 0))
-        self.task_pill = StatusPill(footer)
-        self.task_pill.grid(row=0, column=2, padx=(small, 0))
+        self.progress = ActivityBar(footer, theme=self.theme, width=84, height=5)
+        self.progress.grid(row=0, column=2, padx=(small, 0))
         self.reconnect_button = ttk.Button(footer, text="重新连接", command=self.reconnect_library,
                                            style="warning.ActionPill.TButton")
         self.reconnect_button.grid(row=0, column=3, padx=(small, 0))
         self.cancel_task_button = ttk.Button(footer, text="取消邮箱连接", command=self.cancel_mail_connection,
-                                             style="occupied.ActionPill.TButton")
+                                             style="Cancel.TButton")
         self.cancel_task_button.grid(row=0, column=4, padx=(small, 0))
         for control in (self.progress, self.task_pill, self.reconnect_button, self.cancel_task_button):
             control.grid_remove()
@@ -284,7 +288,9 @@ class Workbench(tk.Tk):
             path.pack_configure(pady=tiny if compact else small)
             separator.grid_configure(pady=(tiny if compact else medium, 0))
             footer.grid_configure(pady=(tiny if compact else small, 0))
-            footer.rowconfigure(0, minsize=p(24) if compact else p(28))
+            footer.rowconfigure(0, minsize=p(26) if compact else p(30))
+            self.progress.configure(width=p(56) if compact else p(84))
+            self.cancel_task_button.configure(style="Compact.Cancel.TButton" if compact else "Cancel.TButton")
             if compact:
                 brand_subtitle.pack_forget()
                 heading.grid_remove()
@@ -315,7 +321,7 @@ class Workbench(tk.Tk):
         p = self.theme.px
         tiny, small, medium, large, _ = self.theme.space
         page.columnconfigure(0, weight=1)
-        page.rowconfigure(5, weight=1)
+        page.rowconfigure(6, weight=1)
         self.stats_frame = ttk.Frame(page)
         self.stats_frame.grid(row=0, column=0, sticky="ew", pady=(0, large))
         self.stats = []
@@ -348,30 +354,32 @@ class Workbench(tk.Tk):
         filters.grid(row=2, column=0, sticky="ew", pady=(0, small))
         filters.columnconfigure(1, weight=1)
         self.filter = tk.StringVar(self, value="全部")
-        self.filter_control = SegmentedControl(filters, ("全部", "待核对", "可用", "已占用", "同票冲突"),
+        self.filter_labels = ("全部", "待核对", "可用", "已占用", "同票冲突", "已移出")
+        self.compact_filter_labels = ("全部", "待核", "可用", "占用", "冲突", "移出")
+        self.filter_control = SegmentedControl(filters, self.filter_labels,
                                                variable=self.filter, command=self.fill_invoices, theme=self.theme)
         self.filter_control.grid(row=0, column=0, sticky="w")
         searchbar = ttk.Frame(filters)
         searchbar.grid(row=0, column=1, sticky="e", padx=(small, 0))
         ttk.Label(searchbar, text="搜索", style="Muted.TLabel").pack(side="left", padx=(0, small))
-        search_field = tk.Frame(searchbar, background=COLORS.line, borderwidth=0, padx=1, pady=1)
+        search_field = ttk.Frame(searchbar, style="SearchBox.TFrame", padding=(p(4), p(2)))
         search_field.pack(side="left", fill="x", expand=True)
         self.search = tk.StringVar(self)
-        self.search_entry = ttk.Entry(search_field, textvariable=self.search, width=22, style="Search.TEntry")
+        self.search_entry = ttk.Entry(search_field, textvariable=self.search, width=18, style="Search.TEntry")
         self.clear_search_button = ttk.Button(search_field, text="×", style="SearchClear.TButton",
                                              command=self.clear_search)
         self.clear_search_button.pack(side="right", fill="y")
         self.search_entry.pack(side="left", fill="both", expand=True)
         for widget in (self.search_entry, self.clear_search_button):
-            widget.bind("<FocusIn>", lambda event: search_field.configure(background=COLORS.secondary))
-            widget.bind("<FocusOut>", lambda event: search_field.configure(background=COLORS.line))
+            widget.bind("<FocusIn>", lambda event: search_field.configure(style="Focused.SearchBox.TFrame"))
+            widget.bind("<FocusOut>", lambda event: search_field.configure(style="SearchBox.TFrame"))
         self.search.trace_add("write", lambda *_: self.fill_invoices())
         self.search_entry.bind("<Escape>", lambda event: self.clear_search())
         self.list_summary = tk.StringVar(self, value=INVOICE_IMPORT_GUIDE)
         summary = ttk.Label(page, textvariable=self.list_summary, style="Muted.TLabel", width=1)
         summary.grid(row=3, column=0, sticky="ew", pady=(0, small))
         wrap_label(summary)
-        self.import_banner = ttk.Frame(page, style="Surface.TFrame", padding=(small, tiny))
+        self.import_banner = ttk.Frame(page, style="SurfaceCard.TFrame", padding=(small, tiny))
         self.import_banner.grid(row=4, column=0, sticky="ew", pady=(0, small))
         self.import_banner.grid_remove()
         ttk.Button(self.import_banner, text="×", style="Quiet.TButton", command=self.dismiss_import_result).pack(side="right")
@@ -381,16 +389,32 @@ class Workbench(tk.Tk):
         self.import_result = ttk.Label(self.import_banner, width=1, justify="left")
         self.import_result.pack(side="left", fill="x", expand=True)
         wrap_label(self.import_result, inset=2 * small)
+        self.batch_bar = ttk.Frame(page, style="SurfaceCard.TFrame", padding=(small, tiny))
+        self.batch_bar.grid(row=5, column=0, sticky="ew", pady=(0, small))
+        self.batch_bar.grid_remove()
+        self.batch_bar_text = tk.StringVar(self)
+        ttk.Label(self.batch_bar, textvariable=self.batch_bar_text, style="Section.TLabel").pack(side="left")
+        ttk.Button(self.batch_bar, text="取消多选", style="Quiet.TButton",
+                   command=self.clear_multi_selection).pack(side="right")
+        self.batch_delete_button = ttk.Button(self.batch_bar, text="删除所选…", style="Danger.TButton",
+                                              command=self.delete_selected_invoices)
+        self.batch_delete_button.pack(side="right", padx=(0, small))
+        self.batch_restore_button = ttk.Button(self.batch_bar, text="恢复候选",
+                                               command=lambda: self.archive_selected_invoices(False))
+        self.batch_restore_button.pack(side="right", padx=(0, small))
+        self.batch_archive_button = ttk.Button(self.batch_bar, text="移出候选",
+                                               command=lambda: self.archive_selected_invoices(True))
+        self.batch_archive_button.pack(side="right", padx=(0, small))
         splitter = self.splitter = ttk.Panedwindow(page, orient="horizontal")
-        splitter.grid(row=5, column=0, sticky="nsew")
+        splitter.grid(row=6, column=0, sticky="nsew")
         left, right = ttk.Frame(splitter), ttk.Frame(splitter, padding=(large, 0, 0, 0))
         self.detail_pane = right
         self.detail_visible = False
         splitter.add(left, weight=6)
         columns = ("file", "number", "date", "amount", "state")
         self.tree = ttk.Treeview(left, columns=columns, displaycolumns=("amount", "number", "date", "file"),
-                                 show=("tree", "headings"), selectmode="browse", style="Invoice.Treeview")
-        self.tree.heading("#0", text="状态 / 来源")
+                                 show=("tree", "headings"), selectmode="extended", style="Invoice.Treeview")
+        self.tree.heading("#0", text="状态 / 格式")
         self.tree.column("#0", width=p(142), minwidth=p(142), stretch=False)
         for name, title, width in zip(columns[:-1], ("文件名", "发票号码", "开票日期", "金额 / 元"), (190, 190, 110, 100)):
             self.tree.heading(name, text=title)
@@ -402,9 +426,12 @@ class Workbench(tk.Tk):
         ttk.Label(self.empty_card, text="没有匹配的发票", style="Section.TLabel", anchor="center").pack(fill="x")
         self.empty_clear = ttk.Button(self.empty_card, text="清除筛选", command=self.reset_invoice_filters)
         self.empty_clear.pack(pady=(small, 0))
+        self.invoice_menu = PopoverMenu(self, theme=self.theme)
         self.tree.bind("<<TreeviewSelect>>", self.select_invoice)
         self.tree.bind("<ButtonRelease-1>", lambda event: self.show_detail()
-                       if self.current_id and self.tree.identify_row(event.y) == self.current_id else None)
+                       if len(self.tree.selection()) == 1 and self.current_id and self.tree.identify_row(event.y) == self.current_id else None)
+        self.tree.bind("<Button-3>", self.invoice_context_menu)
+        self.tree.bind("<Delete>", lambda event: self.delete_selected_invoices())
         self.tree.bind("<Up>", lambda event: self.move_invoice(-1))
         self.tree.bind("<Down>", lambda event: self.move_invoice(1))
         self.details_title = tk.StringVar(self, value="选择一张发票查看详情")
@@ -425,13 +452,25 @@ class Workbench(tk.Tk):
         self.review_actions.pack(side="bottom", fill="x")
         self.review_button = self.button(self.review_actions, "保存字段并核验", self.save_review, True, side="left")
         self.archive_button = self.button(self.review_actions, "移出候选", self.archive_invoice, side="left", padx=(small, 0))
-        self.archive_button.configure(style="Danger.TButton")
+        self.delete_button = self.button(self.review_actions, "删除", self.delete_current_invoice, side="right")
+        self.delete_button.configure(style="Danger.TButton")
         self.review_banner = tk.Button(form_page, textvariable=self.warning_text, anchor="w", justify="left",
                                        font=(FONT, 9), padx=small, pady=tiny, width=1,
                                        relief="flat", borderwidth=0, highlightthickness=1,
                                        highlightcolor=COLORS.secondary, command=self.show_review_issues)
         self.review_banner.bind("<Configure>", lambda event: self.review_banner.configure(wraplength=max(1, event.width - 2 * small)))
         self.review_banner.pack(fill="x", pady=(0, tiny))
+        self.missing_file_bar = ttk.Frame(form_page, style="SurfaceCard.TFrame", padding=(small, tiny))
+        self.missing_file_label = ttk.Label(self.missing_file_bar, text="原件缺失，可补充替换或删除此记录。",
+                                            style="error.SettingsFeedback.TLabel", width=1, justify="left")
+        self.missing_file_label.pack(side="left", fill="x", expand=True)
+        wrap_label(self.missing_file_label)
+        self.missing_delete_button = ttk.Button(self.missing_file_bar, text="删除记录", style="Compact.Danger.TButton",
+                                                command=self.delete_current_invoice)
+        self.missing_delete_button.pack(side="right", padx=(tiny, 0))
+        self.missing_replace_button = ttk.Button(self.missing_file_bar, text="替换/补充原件", style="Compact.TButton",
+                                                 command=self.repair_missing_original)
+        self.missing_replace_button.pack(side="right")
         self.form_scroll = ScrollableFrame(form_page, theme=self.theme)
         self.form_scroll.pack(fill="both", expand=True)
         form = self.form_scroll.content
@@ -455,13 +494,23 @@ class Workbench(tk.Tk):
                               style="Hint.TLabel", width=1)
         help_text.grid(row=19, column=0, sticky="ew", padx=(0, small), pady=tiny)
         wrap_label(help_text)
-        self.recognize_button = ttk.Button(form, text="重新识别原件", command=self.recognize_again, state="disabled")
-        self.recognize_button.grid(row=20, column=0, sticky="w", pady=(small, 0))
+        form_tools = ttk.Frame(form)
+        form_tools.grid(row=20, column=0, sticky="ew", pady=(small, 0), padx=(0, small))
+        self.recognize_button = ttk.Button(form_tools, text="重新识别原件", command=self.recognize_again, state="disabled")
+        self.recognize_button.pack(side="left")
+        self.form_replace_button = ttk.Button(form_tools, text="替换原件…", command=self.replace_or_add_original, state="disabled")
+        self.form_replace_button.pack(side="left", padx=(small, 0))
         self.form_scroll.enable_scrolling()
         filebar = ttk.Frame(preview)
         filebar.pack(fill="x", pady=(0, small))
         self.file_choice = ttk.Combobox(filebar, state="readonly", width=1)
-        self.original_button = self.button(filebar, "打开原件", self.open_original, side="right", padx=(small, 0))
+        self.file_more_menu = PopoverMenu(self, theme=self.theme)
+        self.file_more_button = ttk.Button(filebar, text="⋯", width=2, style="Quiet.TButton",
+                                           command=self.open_file_more_menu, state="disabled")
+        self.file_more_button.pack(side="right", padx=(tiny, 0))
+        self.original_button = self.button(filebar, "打开原件", self.open_original, side="right", padx=(tiny, 0))
+        self.replace_original_button = ttk.Button(filebar, text="替换原件", command=self.replace_or_add_original, state="disabled")
+        self.replace_original_button.pack(side="right", padx=(small, 0))
         self.file_choice.pack(side="left", fill="x", expand=True)
         self.file_choice.bind("<<ComboboxSelected>>", self.preview_file_changed)
         zoom = ttk.Frame(preview)
@@ -504,7 +553,7 @@ class Workbench(tk.Tk):
             nonlocal compact, layout
             short = event.height < p(515)
             use_short_labels = short or event.width < p(650)
-            compact_filters = event.width < p(650)
+            compact_filters = event.width < p(700)
             small_metrics = event.height < p(400)
             if (short, use_short_labels, compact_filters, small_metrics) == layout:
                 return
@@ -520,20 +569,28 @@ class Workbench(tk.Tk):
             self.review_banner.pack_configure(pady=0 if compact else (0, tiny))
             labels = ("核对", "预览", "文本") if compact_filters else self.details.labels
             self.details.control.set_compact(narrow, labels=labels)
-            self.filter_control.set_compact(compact_filters)
-            self.search_entry.configure(width=9 if compact_filters else 22,
+            self.filter_control.set_compact(compact_filters,
+                                            labels=self.compact_filter_labels if compact_filters else self.filter_labels)
+            self.search_entry.configure(width=9 if compact_filters else 18,
                                         style="Compact.Search.TEntry" if small_metrics else "Search.TEntry")
             self.selection_button.configure(style="Compact.Primary.TButton" if small_metrics else "Primary.TButton")
             self.intake_button.configure(style="Compact.TButton" if small_metrics else "TButton")
             self.history_button.configure(style="Compact.Quiet.TButton" if small_metrics else "Quiet.TButton")
             self.review_button.configure(style="Compact.Primary.TButton" if narrow else "Primary.TButton")
             self.review_button.configure(text="保存并核验" if compact_filters else "保存字段并核验")
-            self.archive_button.configure(style="Compact.Danger.TButton" if narrow else "Danger.TButton")
+            self.archive_button.configure(style="Compact.TButton" if narrow else "TButton")
+            self.delete_button.configure(style="Compact.Danger.TButton" if narrow else "Danger.TButton")
             self.review_actions.configure(padding=0 if compact else (0, tiny, 0, 0))
             self.detail_close.configure(style="Compact.Quiet.TButton" if compact else "Quiet.TButton")
             self.file_choice.configure(style="Compact.TCombobox" if compact else "TCombobox")
-            for button in (self.original_button, self.zoom_in_button, self.zoom_out_button, self.zoom_reset_button):
+            for button in (self.original_button, self.zoom_in_button, self.zoom_out_button, self.zoom_reset_button,
+                           self.replace_original_button):
                 button.configure(style="Compact.TButton" if compact else "TButton")
+            if narrow:
+                self.replace_original_button.pack_forget()
+            elif not self.replace_original_button.winfo_manager():
+                self.replace_original_button.pack(side="right", padx=(small, 0), before=self.file_choice)
+            self.file_more_button.configure(style="Compact.Quiet.TButton" if compact else "Quiet.TButton")
             self.zoom_fit_button.configure(style="Compact.Quiet.TButton" if compact else "Quiet.TButton")
             filebar.pack_configure(pady=(0, p(2) if small_metrics else gap))
             zoom.pack_configure(pady=(0, p(2) if small_metrics else gap))
@@ -690,6 +747,21 @@ class Workbench(tk.Tk):
         path = ttk.Label(database, textvariable=self.database_text, style="Muted.TLabel", width=1)
         path.pack(fill="x", pady=(space.small, 0))
         wrap_label(path)
+        health, health_header = self._settings_card(panel, "资料库维护")
+        self.health_check_button = self.button(health_header, "检查原件与冗余文件", self.check_library_health, side="right")
+        self.health_summary = tk.StringVar(self, value=LIBRARY_HEALTH_HINT)
+        health_label = ttk.Label(health, textvariable=self.health_summary, style="Muted.TLabel", width=1, justify="left")
+        health_label.pack(fill="x", pady=(space.small, space.medium))
+        wrap_label(health_label)
+        health_actions = ttk.Frame(health)
+        health_actions.pack(fill="x")
+        self.health_locate_missing_button = ttk.Button(health_actions, text="查看缺失记录",
+                                                       command=self.locate_missing_originals, state="disabled")
+        self.health_locate_missing_button.pack(side="left")
+        self.health_cleanup_button = ttk.Button(health_actions, text="清理冗余文件…", style="Danger.TButton",
+                                                command=self.cleanup_orphan_files, state="disabled")
+        self.health_cleanup_button.pack(side="left", padx=(space.small, 0))
+        self._last_health = None
         reset, _ = self._settings_card(panel, "恢复初始化")
         notice = ttk.Label(reset, text="清空记录和设置。保留工作区位置、原件和导出文件。",
                            style="Muted.TLabel", width=1)
@@ -813,6 +885,8 @@ class Workbench(tk.Tk):
             old.close()
         self.settings = settings
         self.current_id = None
+        self._last_health = None
+        self.health_summary.set(LIBRARY_HEALTH_HINT)
         self.clear_detail()
         self.dismiss_import_result()
         self.search.set("")
@@ -879,15 +953,27 @@ class Workbench(tk.Tk):
             entry.configure(state="normal" if editable else "readonly")
         self.review_button.configure(state="normal" if editable else "disabled")
         verification = item["verification"] if item else {}
-        can_recognize = (editable and item["files"]
+        missing_files = set(item.get("missing_files") or ()) if item else set()
+        can_recognize = (editable and item["files"] and not missing_files
                          and (not verification.get("passed") or verification.get("mode") == "manual"))
         self.recognize_button.configure(state="normal" if can_recognize else "disabled")
+        self.form_replace_button.configure(state="normal" if editable else "disabled")
         self.status_choice.configure(state="readonly" if self.session_ok and not self.busy and item else "disabled")
         archivable = (self.session_ok and not self.busy and item
                       and (item.get("archived") or item.get("reimbursement_status") not in OCCUPIED_STATUSES))
         self.archive_button.configure(state="normal" if archivable else "disabled")
-        self.original_button.configure(state="normal" if self.session_ok and not self.busy and self.selected_file()
-                                       else "disabled")
+        deletable = (self.session_ok and not self.busy and bool(item)
+                     and item.get("reimbursement_status") not in OCCUPIED_STATUSES)
+        self.delete_button.configure(state="normal" if deletable else "disabled")
+        self.missing_replace_button.configure(state="normal" if editable else "disabled")
+        self.missing_delete_button.configure(state="normal" if deletable else "disabled")
+        selected_file = self.selected_file()
+        file_available = bool(selected_file and selected_file["id"] not in missing_files)
+        self.original_button.configure(state="normal" if enabled and file_available else "disabled")
+        self.replace_original_button.configure(state="normal" if editable else "disabled")
+        self.file_more_button.configure(state="normal" if enabled and (editable or selected_file) else "disabled")
+        self._update_batch_bar()
+        self._update_health_buttons()
         self.update_batch_export()
 
     def connection_error(self, text):
@@ -1017,40 +1103,63 @@ class Workbench(tk.Tk):
     def fill_invoices(self):
         query = self.search.get().strip().lower()
         active_filter = self.filter.get()
+        missing_ids = (set(self._last_health["missing_invoice_ids"])
+                       if self._last_health and active_filter == "全部" and query == "原件缺失" else None)
         for target, button in self.metric_buttons.items():
             button.configure(style="Selected.Metric.TButton" if active_filter == target else "Metric.TButton")
         self.clear_search_button.configure(state="normal" if self.search.get() else "disabled")
+        previous_selection = tuple(self.tree.selection())
         selected = self.current_id
         self.tree.delete(*self.tree.get_children())
+        archived_total = 0
         for item in self.invoices_by_id.values():
-            if query:
+            archived = bool(item.get("archived"))
+            if archived:
+                archived_total += 1
+            if missing_ids is not None:
+                if item["id"] not in missing_ids or not item.get("missing_files"):
+                    continue
+            elif query:
                 documents = list(item.get("files", ())) + list(item.get("mail_xml", ()))
                 haystack = " ".join(str(item.get(k) or "") for k in
                                     ("number", "buyer_name", "buyer_tax_id", "seller_name", "note"))
                 haystack += " " + " ".join(str(document.get("name") or "") for document in documents)
+                haystack += f" {primary_format_label(item)} {state_label(item)}"
+                if item.get("missing_files"):
+                    haystack += " 原件缺失 缺失"
                 if query not in haystack.lower():
                     continue
             occupied = item.get("reimbursement_status") in OCCUPIED_STATUSES
             available = selectable(item)
-            pending = not item.get("archived") and not occupied and not available
-            matches = {"全部": True, "待核对": pending, "可用": available,
-                       "已占用": occupied, "同票冲突": bool(item.get("duplicate"))}
-            if not matches[active_filter]:
+            pending = not archived and not occupied and not available
+            matches = {"全部": not archived, "待核对": pending, "可用": available,
+                       "已占用": occupied, "同票冲突": bool(item.get("duplicate")), "已移出": archived}
+            if missing_ids is None and not matches.get(active_filter, not archived):
                 continue
             status = state_label(item)
-            tone = "occupied" if occupied or item.get("archived") else "error" if item.get("duplicate") else "warning" if pending else "success"
+            has_missing = bool(item.get("missing_files"))
+            tone = ("occupied" if occupied or archived
+                    else "error" if item.get("duplicate") or has_missing
+                    else "warning" if pending else "success")
             from_mail = any("@" in source.partition(" / ")[0] and " / " in source
                             and not Path(source.partition(" / ")[0]).anchor for source in item["sources"])
-            origin = "邮件" if from_mail else "本地"
-            badges = {"image": self.theme.badge_strip((status, tone), (origin, "info" if from_mail else "occupied"))}
+            fmt = primary_format_label(item)
+            origin_tag = (f"邮·{fmt}" if from_mail else fmt) if fmt != "缺原件" else ("邮件" if from_mail else "本地")
+            badges = {"image": self.theme.badge_strip((status, tone), (origin_tag, "info" if from_mail else "occupied"))}
             if self.theme.status_font is None:
-                badges = {"text": f"{status} · {origin}"}
+                badges = {"text": f"{status} · {origin_tag}"}
             documents = item["files"] or item.get("mail_xml", ())
             filename = documents[0]["name"] if documents else "待补充原件"
             self.tree.insert("", "end", iid=item["id"],
                              values=(filename, item["number"] or "待填写票号", item["date"] or "—",
                                      yuan(item["amount_cents"]) if item["amount_cents"] else "待填写", status), **badges)
-        if selected:
+        if len(previous_selection) > 1:
+            kept = [iid for iid in previous_selection if self.tree.exists(iid)]
+            if kept:
+                self.tree.selection_set(kept)
+                self.tree.focus(kept[0])
+            self._update_batch_bar()
+        elif selected:
             if self.tree.exists(selected):
                 self.tree.selection_set(selected)
                 self.tree.focus(selected)
@@ -1060,7 +1169,17 @@ class Workbench(tk.Tk):
             if self.current_id:
                 self.update_review_banner()
         count, total = len(self.tree.get_children()), len(self.snapshot.get("invoices", []))
-        self.list_summary.set(f"显示 {count} / {total} 张" if total else INVOICE_IMPORT_GUIDE)
+        active_total = total - archived_total
+        if not total:
+            self.list_summary.set(INVOICE_IMPORT_GUIDE)
+        elif missing_ids is not None:
+            self.list_summary.set(f"健康检查发现 {count} 张发票的原件缺失")
+        elif active_filter == "已移出":
+            self.list_summary.set(f"显示 {count} / {archived_total} 张已移出")
+        elif archived_total:
+            self.list_summary.set(f"显示 {count} / {active_total} 张 · 另有 {archived_total} 张已移出")
+        else:
+            self.list_summary.set(f"显示 {count} / {total} 张")
         if total and not count:
             self.empty_card.place(relx=0.5, rely=0.55, anchor="center")
         else:
@@ -1079,6 +1198,7 @@ class Workbench(tk.Tk):
         if not item:
             self.review_messages = []
             self.warning_text.set("")
+            self.missing_file_bar.pack_forget()
             return
         detail_title = item["number"] or "待填写票号"
         if self.draft_is_filtered():
@@ -1086,10 +1206,19 @@ class Workbench(tk.Tk):
         if detail_title != self.details_title.get():
             self.details_title.set(detail_title)
         verification = item.get("verification", {})
-        passed = bool(verification.get("passed"))
+        has_missing = bool(item.get("missing_files"))
+        passed = bool(verification.get("passed")) and not has_missing
         manual = passed and verification.get("mode") == "manual"
         auto_issues = list(verification.get("auto_issues") or ()) if manual else []
         messages = auto_issues if passed else list(verification.get("issues", []))
+        if has_missing:
+            missing_msg = "磁盘上的原件文件已缺失，请点击「替换/补充原件」恢复，或点击「删除」清理此失效记录。"
+            if missing_msg not in messages:
+                messages.insert(0, missing_msg)
+        if ofd_ref := item.get("mail_ofd_reference"):
+            summary_text = ofd_ref.get("summary")
+            if summary_text and summary_text not in messages:
+                messages.append(summary_text)
         if item.get("duplicate"):
             messages.insert(0, "存在同票冲突，请修正字段或移出错误记录。")
         if not item.get("company_match"):
@@ -1097,6 +1226,8 @@ class Workbench(tk.Tk):
         self.review_messages = messages
         if self.dirty:
             title = "有未保存的核对修改"
+        elif has_missing:
+            title = "原件文件缺失"
         elif item.get("duplicate"):
             title = "存在同票冲突"
         elif manual:
@@ -1110,16 +1241,24 @@ class Workbench(tk.Tk):
         elif messages:
             title += f" · 查看 {len(messages)} 项核验提示"
         self.warning_text.set(title)
-        tone = "error" if item.get("duplicate") else "warning" if self.dirty or not passed or not item.get("company_match") else "success"
+        tone = "error" if item.get("duplicate") or has_missing else "warning" if self.dirty or not passed or not item.get("company_match") else "success"
         self.detail_status.configure(text=state_label(item))
         if item.get("reimbursement_status") in OCCUPIED_STATUSES or item.get("archived"):
             self.detail_status.set_tone("occupied")
         else:
-            self.detail_status.set_tone("error" if item.get("duplicate") else "warning" if not passed or not item.get("company_match") else "success")
+            self.detail_status.set_tone("error" if item.get("duplicate") or has_missing else "warning" if not passed or not item.get("company_match") else "success")
         background, foreground = getattr(COLORS, tone + "_bg"), getattr(COLORS, tone)
         self.review_banner.configure(background=background, foreground=foreground, activebackground=background,
                                       activeforeground=foreground, highlightbackground=background,
                                       cursor="hand2" if messages else "", takefocus=bool(messages))
+        if has_missing or not item.get("files"):
+            self.missing_file_label.configure(
+                text="磁盘原件缺失，可替换恢复或删除记录。" if has_missing else "尚未关联原件，请补充或删除记录。"
+            )
+            if not self.missing_file_bar.winfo_manager():
+                self.missing_file_bar.pack(fill="x", pady=(0, self.theme.space.tiny), before=self.form_scroll)
+        else:
+            self.missing_file_bar.pack_forget()
 
     def show_review_issues(self):
         if self.review_messages:
@@ -1129,11 +1268,51 @@ class Workbench(tk.Tk):
         return not self.dirty or messagebox.askyesno("尚未保存", "当前字段修改尚未保存。放弃修改并继续？",
                                                     parent=parent or self)
 
+    def _update_batch_bar(self):
+        selection = tuple(iid for iid in self.tree.selection() if iid in self.invoices_by_id)
+        if len(selection) < 2:
+            self.batch_bar.grid_remove()
+            return
+        items = [self.invoices_by_id[iid] for iid in selection]
+        total = sum(item.get("amount_cents", 0) for item in items)
+        self.batch_bar_text.set(f"已选 {len(items)} 张 · 票面合计 ¥{yuan(total)}")
+        enabled = self.session_ok and not self.busy
+        any_occupied = any(item.get("reimbursement_status") in OCCUPIED_STATUSES for item in items)
+        any_active = any(not item.get("archived") for item in items)
+        any_archived = any(item.get("archived") for item in items)
+        self.batch_archive_button.configure(state="normal" if enabled and any_active and not any_occupied else "disabled")
+        self.batch_restore_button.configure(state="normal" if enabled and any_archived else "disabled")
+        self.batch_delete_button.configure(state="normal" if enabled and not any_occupied else "disabled")
+        self.batch_bar.grid()
+
+    def clear_multi_selection(self):
+        self.tree.selection_remove(*self.tree.selection())
+        self.batch_bar.grid_remove()
+        self.update_actions()
+
     def select_invoice(self, event=None):
         if self.selecting_invoice:
             return
         selection = self.tree.selection()
+        if len(selection) > 1:
+            self.selecting_invoice = True
+            try:
+                if not self.allow_discard():
+                    if self.current_id and self.tree.exists(self.current_id):
+                        self.tree.selection_set(self.current_id)
+                        self.tree.focus(self.current_id)
+                    else:
+                        self.tree.selection_remove(*self.tree.selection())
+                    self._update_batch_bar()
+                    return
+                self.clear_detail()
+                self.update_actions()
+            finally:
+                self.selecting_invoice = False
+            return
+        self.batch_bar.grid_remove()
         if not selection or selection[0] == self.current_id:
+            self._update_batch_bar()
             return
         self.selecting_invoice = True
         try:
@@ -1151,6 +1330,71 @@ class Workbench(tk.Tk):
                 self.load_invoice(item)
         finally:
             self.selecting_invoice = False
+
+    def invoice_context_menu(self, event):
+        row = self.tree.identify_row(event.y)
+        if not row or not self.session_ok or self.busy:
+            return
+        current = tuple(self.tree.selection())
+        if row not in current:
+            self.tree.selection_set(row)
+            self.tree.focus(row)
+            self.select_invoice()
+            current = tuple(self.tree.selection())
+        if row not in current or (len(current) == 1 and self.current_id != row):
+            return "break"
+        self.invoice_menu.clear()
+        if len(current) > 1:
+            items = [self.invoices_by_id[iid] for iid in current if iid in self.invoices_by_id]
+            any_occupied = any(item.get("reimbursement_status") in OCCUPIED_STATUSES for item in items)
+            if any(not item.get("archived") for item in items):
+                self.invoice_menu.add_command(
+                    label=f"移出候选（{len(items)} 张）",
+                    command=lambda: self.archive_selected_invoices(True),
+                    state="disabled" if any_occupied else "normal",
+                )
+            if any(item.get("archived") for item in items):
+                self.invoice_menu.add_command(
+                    label=f"恢复候选（{len(items)} 张）",
+                    command=lambda: self.archive_selected_invoices(False),
+                )
+            self.invoice_menu.add_separator()
+            self.invoice_menu.add_command(
+                label=f"删除所选发票（{len(items)} 张）…",
+                command=self.delete_selected_invoices,
+                state="disabled" if any_occupied else "normal",
+            )
+        else:
+            item = self.invoices_by_id.get(row)
+            if not item:
+                return
+            occupied = item.get("reimbursement_status") in OCCUPIED_STATUSES
+            archived = bool(item.get("archived"))
+            editable = not occupied and not archived
+            missing = set(item.get("missing_files") or ())
+            has_usable_file = bool(item["files"] and item["files"][0]["id"] not in missing)
+            self.invoice_menu.add_command(label="打开原件", command=self.open_original,
+                                          state="normal" if has_usable_file else "disabled")
+            self.invoice_menu.add_command(label="在文件夹中显示", command=self.reveal_original,
+                                          state="normal" if item["files"] else "disabled")
+            self.invoice_menu.add_separator()
+            self.invoice_menu.add_command(label="替换原件…", command=self.replace_or_add_original,
+                                          state="normal" if editable else "disabled")
+            self.invoice_menu.add_command(label="补充原件…", command=self.add_current_original,
+                                          state="normal" if editable else "disabled")
+            self.invoice_menu.add_separator()
+            self.invoice_menu.add_command(
+                label="恢复候选" if archived else "移出候选",
+                command=self.archive_invoice,
+                state="normal" if (archived or not occupied) else "disabled",
+            )
+            self.invoice_menu.add_command(
+                label="删除发票…",
+                command=self.delete_current_invoice,
+                state="disabled" if occupied else "normal",
+            )
+        self.invoice_menu.show(event.x_root, event.y_root)
+        return "break"
 
     def move_invoice(self, direction):
         ids = self.tree.get_children()
@@ -1197,7 +1441,8 @@ class Workbench(tk.Tk):
         self.invoice_status.set(INVOICE_STATUS[item["reimbursement_status"]])
         self.status_choice.configure(state="readonly" if self.session_ok and not self.busy else "disabled")
         files = item["files"]
-        self.file_choice["values"] = [f["name"] for f in files]
+        missing = set(item.get("missing_files") or ())
+        self.file_choice["values"] = [f"{f['name']}（原件缺失）" if f["id"] in missing else f["name"] for f in files]
         if 0 <= file_index < len(files):
             self.file_choice.current(file_index)
         else:
@@ -1208,6 +1453,8 @@ class Workbench(tk.Tk):
             self.clear_preview()
         raw = item.get("raw_text") or ("已分析邮件 XML，请补充可核验的发票原件。" if not files and item.get("mail_xml")
                                     else "此文件暂无可提取文字，自动核验无法完成。")
+        if ofd_ref := item.get("mail_ofd_reference"):
+            raw = f"【{ofd_ref['summary']}】\n\n{raw}"
         self.set_text(self.raw, raw)
         self.archive_button.configure(text="恢复候选" if item.get("archived") else "移出候选")
         self.loading = False
@@ -1292,6 +1539,7 @@ class Workbench(tk.Tk):
 
     def preview_file_changed(self, event=None):
         self.preview.file_changed()
+        self.update_actions()
 
     def zoom_preview(self, factor):
         self.preview.zoom_by(factor)
@@ -1335,15 +1583,180 @@ class Workbench(tk.Tk):
     def preview_resize_position(self):
         return self.preview.resize_position
 
+    def open_file_more_menu(self):
+        item = self.selected_item()
+        if not item or not self.session_ok or self.busy:
+            return
+        editable = item.get("reimbursement_status") not in OCCUPIED_STATUSES and not item.get("archived")
+        selected = self.selected_file()
+        self.file_more_menu.clear()
+        self.file_more_menu.add_command(label="替换原件…", command=self.replace_or_add_original,
+                                        state="normal" if editable else "disabled")
+        self.file_more_menu.add_command(label="补充原件…", command=self.add_current_original,
+                                        state="normal" if editable else "disabled")
+        self.file_more_menu.add_command(label="移除当前原件…", command=self.remove_current_original,
+                                        state="normal" if (editable and selected and len(item["files"]) >= 2) else "disabled")
+        self.file_more_menu.add_separator()
+        self.file_more_menu.add_command(label="在文件夹中显示", command=self.reveal_original,
+                                        state="normal" if selected else "disabled")
+        x = self.file_more_button.winfo_rootx()
+        y = self.file_more_button.winfo_rooty() + self.file_more_button.winfo_height()
+        self.file_more_menu.show(x, y)
+
     def open_original(self):
         file = self.selected_file()
         if file and self.store:
             try:
                 path = self.store.original(file)
-                import os
                 os.startfile(str(path))
             except (UserError, OSError) as exc:
                 messagebox.showerror("无法打开原件", str(exc), parent=self)
+
+    def reveal_original(self):
+        file = self.selected_file()
+        if not file or not self.store:
+            return
+        try:
+            path = self.store._original_path(file)
+            if path.is_file():
+                if os.name == "nt":
+                    subprocess.Popen(["explorer", "/select,", str(path)])
+                else:
+                    os.startfile(str(path.parent))
+            elif path.parent.is_dir():
+                os.startfile(str(path.parent))
+            else:
+                raise UserError("原件及其所在文件夹不存在。")
+        except (UserError, OSError) as exc:
+            messagebox.showerror("无法打开文件夹", str(exc), parent=self)
+
+    def repair_missing_original(self):
+        item = self.selected_item()
+        if not item or not self.store or self.busy:
+            return
+        if not item["files"]:
+            self.add_current_original()
+            return
+        missing = [(index, file) for index, file in enumerate(item["files"])
+                   if not self.store._original_exists(file)]
+        if not missing:
+            self.reload()
+            return
+
+        def repair(index):
+            if self.selected_item() is item and not self.store._original_exists(item["files"][index]):
+                self.file_choice.current(index)
+                self.preview_file_changed()
+                self.replace_or_add_original()
+
+        if len(missing) == 1:
+            repair(missing[0][0])
+            return
+        menu = self.file_more_menu
+        menu.clear()
+        for index, file in missing:
+            menu.add_command(label=f"替换「{file['name']}」…", command=lambda index=index: repair(index))
+        button = self.missing_replace_button
+        menu.show(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def replace_or_add_original(self):
+        item = self.selected_item()
+        if not item or not self.store or self.busy:
+            return
+        if item.get("reimbursement_status") in OCCUPIED_STATUSES or item.get("archived"):
+            return
+        if not item["files"]:
+            self.add_current_original()
+            return
+        if not self.allow_discard():
+            return
+        selected = self.selected_file() or item["files"][0]
+        file_id = selected["id"]
+        allow_xml = Path(selected["path"]).suffix.lower() == ".xml"
+        pattern = "*.pdf *.ofd *.png *.jpg *.jpeg *.xml" if allow_xml else "*.pdf *.ofd *.png *.jpg *.jpeg"
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title="选择新发票原件（优先 PDF）",
+            initialdir=self.settings.get("last_import_directory") or str(self.store.workspace),
+            filetypes=[("发票原件", pattern), ("PDF 发票", "*.pdf"), ("全部支持格式", " ".join(f"*{e}" for e in sorted(SUPPORTED)))],
+        )
+        if not chosen:
+            return
+        store, revision, invoice_id = self.store, self.snapshot["revision"], item["id"]
+        delete_old_library_file = False
+        if selected.get("storage") == "library" and store._original_exists(selected):
+            old_path = store._original_path(selected)
+            prompt = (f"旧原件：{old_path}\n\n若替换后没有其他记录或历史批次引用，是否永久删除该文件？\n"
+                      "选择「否」将替换发票原件并在磁盘上保留旧文件。")
+            delete_old_library_file = messagebox.askyesnocancel("是否删除旧源文件", prompt, parent=self,
+                                                                icon="warning", default="no")
+            if delete_old_library_file is None:
+                return
+
+        def done(result):
+            if self.tree.exists(invoice_id):
+                self.tree.selection_set(invoice_id)
+                self.load_invoice(self.invoices_by_id[invoice_id])
+            note = "已替换原件"
+            if result.get("removed_old_files"):
+                note += "并清理旧原件"
+            elif result.get("retained_for_batches"):
+                note += "（旧原件因历史批次引用已保留）"
+            self.status_text.set(note + "。")
+
+        self.task("正在替换发票原件…",
+                  lambda: store.replace_original(revision, invoice_id, file_id, chosen,
+                                                 delete_old_library_file=delete_old_library_file),
+                  done, preserve_edits=False)
+
+    def add_current_original(self):
+        item = self.selected_item()
+        if not item or not self.store or self.busy or not self.allow_discard():
+            return
+        if item.get("reimbursement_status") in OCCUPIED_STATUSES or item.get("archived"):
+            return
+        pattern = " ".join(f"*{ext}" for ext in sorted(SUPPORTED))
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title="选择要补充的发票原件",
+            initialdir=self.settings.get("last_import_directory") or str(self.store.workspace),
+            filetypes=[("发票原件", pattern), ("PDF 发票", "*.pdf")],
+        )
+        if not chosen:
+            return
+        store, revision, invoice_id = self.store, self.snapshot["revision"], item["id"]
+
+        def done(_result):
+            if self.tree.exists(invoice_id):
+                self.tree.selection_set(invoice_id)
+                self.load_invoice(self.invoices_by_id[invoice_id])
+            self.status_text.set("已补充发票原件。")
+
+        self.task("正在补充发票原件…", lambda: store.add_original(revision, invoice_id, chosen),
+                  done, preserve_edits=False)
+
+    def remove_current_original(self):
+        item = self.selected_item()
+        selected = self.selected_file()
+        if not item or not selected or not self.store or self.busy or not self.allow_discard():
+            return
+        if len(item["files"]) < 2:
+            messagebox.showinfo("无法移除", "发票至少需要保留一份原件。如需更换请使用「替换原件」，如需彻底清理请使用「删除发票」。", parent=self)
+            return
+        prompt = f"确定从当前发票中移除原件「{selected['name']}」？\n\n如该文件不再被其他记录或历史批次引用，将直接永久删除磁盘上的原件文件。"
+        if not messagebox.askyesno("移除原件", prompt, parent=self, icon="warning", default="no"):
+            return
+        store, revision, invoice_id, file_id = self.store, self.snapshot["revision"], item["id"], selected["id"]
+
+        def done(result):
+            if self.tree.exists(invoice_id):
+                self.tree.selection_set(invoice_id)
+                self.load_invoice(self.invoices_by_id[invoice_id])
+            msg = "已移除原件并清理磁盘文件。" if result.get("removed_files") else "已从发票中移除该原件。"
+            self.status_text.set(msg)
+
+        self.task("正在移除原件…", lambda: store.remove_original(revision, invoice_id, file_id),
+                  done, preserve_edits=False)
 
     def _task_channel(self):
         """分配递增的任务编号，返回只携带该编号的事件发送器。"""
@@ -1364,10 +1777,11 @@ class Workbench(tk.Tk):
         self.preserve_edits = preserve_edits
         self.reload_after = reload_after
         self.status_text.set(description)
+        self.task_pill.set_tone("info")
         self.task_pill.configure(text="连接邮箱" if self.connecting_mail else pill)
         self.update_connection_status()
         self.update_actions()
-        self.progress.start(12)
+        self.progress.start(32)
 
         def run():
             try:
@@ -1623,7 +2037,10 @@ class Workbench(tk.Tk):
         if self.current_id != invoice_id and not self.allow_discard(parent=parent):
             return False
         self.pages.select(0)
-        self.reset_invoice_filters()
+        self.search.set("")
+        target_filter = "已移出" if self.invoices_by_id[invoice_id].get("archived") else "全部"
+        self.filter.set(target_filter)
+        self.fill_invoices()
         self.tree.selection_set(invoice_id)
         self.tree.focus(invoice_id)
         self.tree.see(invoice_id)
@@ -1852,6 +2269,8 @@ class Workbench(tk.Tk):
                   "此操作无法撤销。确认恢复初始化？")
         if not messagebox.askyesno("恢复初始化", prompt, parent=self, icon="warning", default="no"):
             return
+        self._last_health = None
+        self.health_summary.set(LIBRARY_HEALTH_HINT)
         store, revision = self.store, self.snapshot["revision"]
         settings = {"data_directory": str(directory)}
         def work():
@@ -1908,10 +2327,140 @@ class Workbench(tk.Tk):
         if not item or not self.store or not self.allow_discard():
             return
         archived = not item.get("archived", False)
-        if not messagebox.askyesno("候选状态", "移出候选后保留原件和记录，可随时恢复。" if archived else "恢复候选并重新自动核验，是否继续？", parent=self):
+        if not messagebox.askyesno("候选状态", "移出候选后保留原件和记录，可在「已移出」筛选中随时恢复。" if archived else "恢复候选并重新自动核验，是否继续？", parent=self):
             return
         revision, item_id = self.snapshot["revision"], item["id"]
         self.task("更新候选状态…", lambda: self.store.archive(revision, item_id, archived), preserve_edits=False)
+
+    def archive_selected_invoices(self, archived: bool):
+        if not self.store or self.busy or not self.session_ok or not self.allow_discard():
+            return
+        ids = [iid for iid in self.tree.selection() if iid in self.invoices_by_id]
+        if not ids:
+            return
+        prompt = (f"将选中的 {len(ids)} 张发票移出候选？\n\n原件和记录会保留，可在「已移出」中随时恢复。"
+                  if archived else f"恢复选中的 {len(ids)} 张发票并重新自动核验？")
+        if not messagebox.askyesno("批量候选状态", prompt, parent=self):
+            return
+        store, revision = self.store, self.snapshot["revision"]
+        self.task("批量更新候选状态…", lambda: store.archive_many(revision, ids, archived),
+                  lambda count: self.status_text.set(f"已{'移出' if archived else '恢复'} {count} 张发票。"),
+                  preserve_edits=False)
+
+    def delete_current_invoice(self):
+        item = self.selected_item()
+        if item:
+            self.delete_selected_invoices([item["id"]])
+
+    def delete_selected_invoices(self, invoice_ids=None):
+        if not self.store or self.busy or not self.session_ok or not self.allow_discard():
+            return
+        ids = list(invoice_ids) if invoice_ids is not None else [iid for iid in self.tree.selection() if iid in self.invoices_by_id]
+        if not ids:
+            return
+        try:
+            impact = self.store.deletion_impact(ids)
+        except (UserError, OSError) as exc:
+            messagebox.showerror("无法删除", str(exc), parent=self)
+            return
+        if impact["occupied"]:
+            messagebox.showerror("无法删除", "所选发票包含已选入批次、已提交或已报销的记录，无法删除。\n请先在发票详情中将状态改为「已退回」或「可用」。", parent=self)
+            return
+        lines = [f"即将从资料库中永久删除 {impact['count']} 张发票记录。"]
+        deletable = impact["deletable_files"]
+        if deletable:
+            preview_names = "、".join(path.name for path in deletable[:3])
+            if len(deletable) > 3:
+                preview_names += f" 等 {len(deletable)} 个文件"
+            lines.append(f"将直接永久删除 {len(deletable)} 份无引用的磁盘原件：{preview_names}")
+        if impact["batch_retained_files"]:
+            lines.append(f"其中 {len(impact['batch_retained_files'])} 份原件仍被历史报销批次引用，将予以保留以确保历史批次可正常导出。")
+        if impact["missing_files"]:
+            lines.append(f"包含 {len(impact['missing_files'])} 份原件已缺失的失效引用，将一并清理其索引。")
+        lines.append("\n此操作不可撤销，确认永久删除？")
+        if not messagebox.askyesno("永久删除发票", "\n".join(lines), parent=self, icon="warning", default="no"):
+            return
+        store, revision = self.store, self.snapshot["revision"]
+
+        def done(result):
+            self.clear_detail()
+            self.batch_bar.grid_remove()
+            self._last_health = None
+            msg = f"已永久删除 {result['deleted']} 张发票"
+            if result["removed_files"]:
+                msg += f"，清理 {result['removed_files']} 份原件"
+            if result["retained_for_batches"]:
+                msg += f"（保留 {result['retained_for_batches']} 份历史批次原件）"
+            self.status_text.set(msg + "。")
+
+        self.task("正在删除发票并清理原件…", lambda: store.delete_invoices(revision, ids, delete_library_files=True),
+                  done, preserve_edits=False)
+
+    def _update_health_buttons(self):
+        enabled = self.session_ok and not self.busy
+        health = self._last_health
+        has_missing = bool(health and health.get("missing_invoice_ids"))
+        has_orphans = bool(health and health["revision"] == self.snapshot.get("revision") and health["orphan_files"])
+        self.health_locate_missing_button.configure(state="normal" if enabled and has_missing else "disabled")
+        self.health_cleanup_button.configure(state="normal" if enabled and has_orphans else "disabled")
+
+    def check_library_health(self):
+        if not self.store or self.busy or not self.session_ok:
+            return
+        store = self.store
+
+        def done(health):
+            self._last_health = health
+            if self.search.get().strip() == "原件缺失":
+                self.fill_invoices()
+            missing_n = len(health["missing_invoice_ids"])
+            orphan_n = len(health["orphan_files"])
+            if not missing_n and not orphan_n:
+                self.health_summary.set("检查完成：所有原件文件完好，工作区无冗余孤立文件。")
+            else:
+                parts = []
+                if missing_n:
+                    parts.append(f"发现 {missing_n} 条发票记录存在原件缺失")
+                if orphan_n:
+                    kb = max(1, round(health["orphan_bytes"] / 1024))
+                    parts.append(f"发现 {orphan_n} 个无引用的孤立文件（约 {kb} KB）")
+                self.health_summary.set("；".join(parts) + "。")
+            self._update_health_buttons()
+
+        self.task("正在检查资料库原件…", store.library_health, done)
+
+    def locate_missing_originals(self):
+        if not self.session_ok or self.busy or not (self._last_health and self._last_health["missing_invoice_ids"]):
+            return
+        self.pages.select(0)
+        self.filter.set("全部")
+        self.search.set("原件缺失")
+        children = self.tree.get_children()
+        if children:
+            self.tree.selection_set(children[0])
+            self.select_invoice()
+
+    def cleanup_orphan_files(self):
+        if not self.store or self.busy or not self.session_ok or not self._last_health:
+            return
+        scan = self._last_health
+        orphans = scan["orphan_files"]
+        if not orphans or scan["revision"] != self.snapshot["revision"]:
+            return
+        kb = max(1, round(scan["orphan_bytes"] / 1024))
+        prompt = f"将永久删除工作区 objects/ 中 {len(orphans)} 个无任何记录或历史批次引用的冗余文件（约 {kb} KB）。\n\n此操作不可撤销，确认清理？"
+        if not messagebox.askyesno("清理冗余文件", prompt, parent=self, icon="warning", default="no"):
+            return
+        store = self.store
+
+        def done(result):
+            self._last_health = {**scan, "orphan_files": {}, "orphan_bytes": 0}
+            self.health_summary.set(f"已永久清理 {result['removed_files']} 个冗余文件。")
+            self._update_health_buttons()
+            self.status_text.set(f"已清理 {result['removed_files']} 个冗余文件。")
+
+        self.task("正在清理冗余文件…", lambda: store.cleanup_orphan_files(scan["revision"], orphans),
+                  done, reload_after=False)
 
     def change_invoice_status(self, event=None):
         item = self.selected_item()

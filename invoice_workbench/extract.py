@@ -968,10 +968,11 @@ def inspect_mail_document(data, suffix, *, allow_ocr):
     if suffix == ".pdf":
         parts, scanned = _read_pdf(data, detect_scans=True)
         result = from_text("\n".join(parts))
-        if (allow_ocr and scanned) or has_invoice_title(result):
+        needs_ocr = scanned or not has_required_fields(result) or bool(result["warnings"])
+        if allow_ocr and needs_ocr or has_invoice_title(result):
             result, ocr = _complete_pdf(data, parts, result)
             return result, False, ocr
-        return result, scanned, False
+        return result, needs_ocr, False
     if suffix == ".ofd":
         result = _ofd_evidence(data, render=False)
         deferred = not allow_ocr and not (has_invoice_content(result) or has_invoice_title(result))

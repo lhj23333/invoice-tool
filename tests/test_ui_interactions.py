@@ -13,7 +13,7 @@ from invoice_workbench.import_dialogs import ImportHistory, LOCAL_MODE, MAIL_MOD
 from invoice_workbench.selection import SelectionDialog
 from invoice_workbench.store import uid
 from invoice_workbench.theme import COLORS, Theme, enable_dpi_awareness
-from invoice_workbench.widgets import ScrollableFrame, SegmentedControl, StatusPill
+from invoice_workbench.widgets import ActivityBar, ScrollableFrame, SegmentedControl, StatusPill
 from .helpers import BUYER, TAX, write_invoice
 from . import test_review_fixes
 
@@ -442,14 +442,38 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(dialog.calculate_button.cget("style"), "Primary.TButton")
         self.click_cell(dialog, item_id, "constraint", double=True)
         self.assertEqual(dialog.constraints[item_id], "排除")
-        dialog.menu_item = item_id
-        dialog.menu.invoke(1)
+        dialog.tree.focus(item_id)
+        dialog.tree.focus_force()
+        self.app.update()
+        dialog.tree.event_generate("<Shift-F10>")
+        self.app.update()
+        dialog.focus_get().event_generate("<Down>")
+        self.app.update()
+        dialog.focus_get().event_generate("<Return>")
+        self.app.update()
         self.assertEqual(dialog.constraints[item_id], "必选")
         dialog.reset_button.invoke()
         self.assertTrue(all(state == "自动" for state in dialog.constraints.values()))
         self.assertEqual(str(dialog.confirm.cget("state")), "disabled")
         self.click_cell(dialog, item_id, "number", double=True)
         self.assertEqual(dialog.constraints[item_id], "必选")
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows 原生消息框")
+    def test_right_click_does_not_open_menu_when_invoice_switch_is_rejected(self):
+        first, second = self.app.tree.get_children()
+        self.app.tree.selection_set(first)
+        self.app.select_invoice()
+        self.app.fields["note"].set("尚未保存的内容")
+        self.app.update()
+        x, y, _, height = self.app.tree.bbox(second)
+        self.answer_dialog(
+            lambda: self.app.tree.event_generate("<Button-3>", x=x + 5, y=y + height // 2),
+            "尚未保存", 7,
+        )
+        self.app.update()
+        self.assertEqual(self.app.tree.selection(), (first,))
+        self.assertEqual(self.app.current_id, first)
+        self.assertIsNone(self.app.invoice_menu._popup)
 
     def test_shortfall_and_stale_plan_cannot_be_committed_directly(self):
         dialog = self.dialog()
@@ -720,6 +744,67 @@ class DpiLayoutTests(unittest.TestCase):
                 self.assertEqual(gdi.GetPixel(dc, widget.winfo_width() - 1, 0), expected, str(widget))
             finally:
                 user.ReleaseDC(hwnd, dc)
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows Tk 绘制")
+    def test_rounded_buttons_and_pills_have_no_corner_artifacts_across_states(self):
+        from ctypes import WinDLL, wintypes
+
+        user = WinDLL("user32")
+        user.GetDC.argtypes = (wintypes.HWND,)
+        user.GetDC.restype = wintypes.HDC
+        user.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+        gdi = WinDLL("gdi32")
+        gdi.GetPixel.argtypes = (wintypes.HDC, wintypes.INT, wintypes.INT)
+        gdi.GetPixel.restype = wintypes.DWORD
+        enable_dpi_awareness()
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        Theme(root)
+        root.geometry("600x480+0+0")
+        widgets = [
+            ttk.Button(root, text="常规按钮", style="TButton"),
+            ttk.Button(root, text="保存字段并核验", style="Primary.TButton"),
+            ttk.Button(root, text="删除", style="Danger.TButton"),
+            ttk.Button(root, text="取消邮箱连接", style="Cancel.TButton"),
+            ttk.Button(root, text="导入记录", style="Quiet.TButton"),
+            ttk.Button(root, text="重新连接", style="warning.ActionPill.TButton"),
+            StatusPill(root, tone="info", text="连接邮箱"),
+        ]
+        for widget in widgets:
+            widget.pack(pady=4)
+        expected = int.from_bytes(bytes.fromhex(COLORS.canvas[1:]), "little")
+        for states in ((), ("active",), ("pressed",), ("disabled",)):
+            for widget in widgets:
+                widget.state(["!active", "!pressed", "!disabled", *states])
+            root.update()
+            for widget in widgets:
+                with self.subTest(style=widget.cget("style"), states=states):
+                    hwnd = widget.winfo_id()
+                    dc = user.GetDC(hwnd)
+                    self.assertTrue(dc)
+                    try:
+                        w, h = widget.winfo_width(), widget.winfo_height()
+                        for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+                            self.assertEqual(gdi.GetPixel(dc, x, y), expected, f"{widget.cget('style')} {states} ({x},{y})")
+                    finally:
+                        user.ReleaseDC(hwnd, dc)
+
+    def test_activity_bar_renders_and_stops_cleanly(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        theme = Theme(root)
+        bar = ActivityBar(root, theme=theme, width=84, height=5)
+        bar.pack()
+        root.update()
+        self.assertEqual(len(bar.find_all()), 1)
+        bar.start(30)
+        root.update()
+        self.assertEqual(len(bar.find_all()), 2)
+        bar.stop()
+        root.update()
+        self.assertEqual(len(bar.find_all()), 1)
+        self.assertIsNone(bar._after_id)
 
     def assert_inside(self, widget, ancestor):
         self.assertTrue(widget.winfo_ismapped(), str(widget))

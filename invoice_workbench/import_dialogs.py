@@ -21,7 +21,8 @@ HISTORY_FILTERS = ("全部", "仅看异常", "待审核", "邮箱收票", "本�
 
 def import_summary(report):
     unit = "封邮件" if report["kind"] == "mail" else "个文件"
-    pending = {row["invoice_id"] for row in report["items"] if row.get("invoice_id") and row.get("detail")}
+    pending = {row["invoice_id"] for row in report["items"]
+               if row.get("result") not in {"note", "dismissed"} and row.get("invoice_id") and row.get("detail")}
     screened = ""
     if stats := report.get("mail_screening"):
         screened = (f" · 候选 {stats['candidates']} 封 · 已过滤 {stats['filtered']} 封"
@@ -349,9 +350,15 @@ class ImportHistory(WorkbenchDialog):
         searchbar = ttk.Frame(toolbar)
         searchbar.pack(side="right", fill="x", expand=True, padx=(space.medium, 0))
         ttk.Label(searchbar, text="搜索", style="Muted.TLabel").pack(side="left", padx=(0, space.small))
-        ttk.Button(searchbar, text="×", style="Quiet.TButton", command=lambda: self.search.set("")).pack(side="right")
-        self.search_entry = ttk.Entry(searchbar, textvariable=self.search, width=1)
-        self.search_entry.pack(fill="x", expand=True)
+        search_field = ttk.Frame(searchbar, style="SearchBox.TFrame", padding=(p(4), p(2)))
+        search_field.pack(side="left", fill="x", expand=True)
+        clear_btn = ttk.Button(search_field, text="×", style="SearchClear.TButton", command=lambda: self.search.set(""))
+        clear_btn.pack(side="right", fill="y")
+        self.search_entry = ttk.Entry(search_field, textvariable=self.search, width=1, style="Search.TEntry")
+        self.search_entry.pack(side="left", fill="both", expand=True)
+        for widget in (self.search_entry, clear_btn):
+            widget.bind("<FocusIn>", lambda event: search_field.configure(style="Focused.SearchBox.TFrame"))
+            widget.bind("<FocusOut>", lambda event: search_field.configure(style="SearchBox.TFrame"))
 
         split = ttk.Frame(self.body)
         split.pack(fill="both", expand=True)
@@ -375,11 +382,11 @@ class ImportHistory(WorkbenchDialog):
         self.summary = ttk.Label(right, style="Muted.TLabel", width=1, justify="left")
         self.summary.pack(fill="x", pady=(space.tiny, space.small))
         wrap_label(self.summary)
-        detail_box = ttk.Frame(right, style="Surface.TFrame", padding=space.small)
+        detail_box = ttk.Frame(right, style="SurfaceCard.TFrame", padding=space.small)
         detail_box.pack(side="bottom", fill="x", pady=(space.small, 0))
         detail_header = ttk.Frame(detail_box, style="Surface.TFrame")
         detail_header.pack(fill="x", pady=(0, space.tiny))
-        self.detail_status = StatusPill(detail_header)
+        self.detail_status = StatusPill(detail_header, surface=True)
         self.detail_status.pack(side="left")
         self.locate_button = ttk.Button(detail_header, text="定位到发票", command=self._locate, state="disabled")
         self.locate_button.pack(side="right")
@@ -424,7 +431,8 @@ class ImportHistory(WorkbenchDialog):
 
     @staticmethod
     def _has_issue(row):
-        return row["result"] == "error" or bool(row.get("invoice_id") and row.get("detail"))
+        return row["result"] == "error" or (row["result"] not in {"note", "dismissed"}
+                                            and bool(row.get("invoice_id") and row.get("detail")))
 
     def _result_style(self, row):
         result = row["result"]

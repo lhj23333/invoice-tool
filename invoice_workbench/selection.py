@@ -8,7 +8,7 @@ from .domain import UserError, money, yuan
 from .labels import selectable
 from .store import uid
 from .theme import COLORS, FONT, MONO, fit_window, wrap_label
-from .widgets import StatusPill, hover_rows, table_scrollers
+from .widgets import PopoverMenu, StatusPill, hover_rows, table_scrollers
 
 if TYPE_CHECKING:
     from .gui import Workbench
@@ -49,7 +49,7 @@ class SelectionDialog(tk.Toplevel):
         panel = ttk.Frame(self, padding=(extra_large, medium))
         panel.pack(fill="both", expand=True)
 
-        dashboard = ttk.Frame(panel, style="Surface.TFrame", padding=(medium, small))
+        dashboard = ttk.Frame(panel, style="SurfaceCard.TFrame", padding=(medium, small))
         dashboard.pack(fill="x", pady=(0, small))
         dashboard.columnconfigure(0, minsize=p(172) + extra_large)
         dashboard.columnconfigure(1, weight=1)
@@ -64,9 +64,9 @@ class SelectionDialog(tk.Toplevel):
         progress_panel.grid(row=0, column=1, sticky="ew")
         badges = ttk.Frame(progress_panel, style="Surface.TFrame")
         badges.pack(fill="x")
-        self.source_badge = StatusPill(badges, textvariable=self.source_text)
+        self.source_badge = StatusPill(badges, textvariable=self.source_text, surface=True)
         self.source_badge.pack(side="left")
-        self.difference_badge = StatusPill(badges, textvariable=self.difference_text)
+        self.difference_badge = StatusPill(badges, textvariable=self.difference_text, surface=True)
         self.difference_badge.pack(side="left", padx=(tiny, 0))
         self.progress_label = ttk.Label(progress_panel, textvariable=self.progress_text, style="SurfaceMuted.TLabel")
         self.progress_label.pack(fill="x", pady=(tiny, 0))
@@ -127,6 +127,8 @@ class SelectionDialog(tk.Toplevel):
         self.tree.bind("<Button-1>", self.click)
         self.tree.bind("<Double-1>", self.toggle)
         self.tree.bind("<Button-3>", self.context_menu)
+        self.tree.bind("<Shift-F10>", self.keyboard_menu)
+        self.tree.bind("<Menu>", self.keyboard_menu)
         self.tree.bind("<space>", self.keyboard_toggle)
         self.tree.bind("<c>", self.keyboard_constraint)
         compact = None
@@ -155,7 +157,7 @@ class SelectionDialog(tk.Toplevel):
                                                  columnspan=1 if compact else 3, padx=small if compact else 0)
 
         self.bind("<Configure>", arrange_dialog, add="+")
-        self.menu = tk.Menu(self, tearoff=False, font=(FONT, 10), background=COLORS.canvas, foreground=COLORS.text)
+        self.menu = PopoverMenu(self, theme=self.theme)
         self.menu_item = None
         for state, label in CONSTRAINT_LABELS.items():
             self.menu.add_command(label=label, command=lambda value=state: self.set_constraint(self.menu_item, value))
@@ -271,18 +273,25 @@ class SelectionDialog(tk.Toplevel):
         self.invalidate()
 
     def context_menu(self, event):
-        item_id = self.tree.identify_row(event.y)
+        return self.show_constraint_menu(self.tree.identify_row(event.y), event.x_root, event.y_root)
+
+    def keyboard_menu(self, event):
+        item_id = self.tree.focus()
+        if item_id:
+            self.tree.see(item_id)
+            bounds = self.tree.bbox(item_id)
+            if bounds:
+                return self.show_constraint_menu(item_id, self.tree.winfo_rootx() + bounds[0],
+                                                 self.tree.winfo_rooty() + bounds[1] + bounds[3])
+        return "break"
+
+    def show_constraint_menu(self, item_id, x, y):
         if not item_id or self.owner.busy or not self.check_workspace():
             return
         self.tree.selection_set(item_id)
         self.tree.focus(item_id)
         self.menu_item = item_id
-        try:
-            self.menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.menu.grab_release()
-            if self.winfo_exists():
-                self.grab_set()
+        self.menu.show(x, y)
         return "break"
 
     def keyboard_toggle(self, event):

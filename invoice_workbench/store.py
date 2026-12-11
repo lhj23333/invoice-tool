@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 from tempfile import TemporaryDirectory
 import threading
 from time import perf_counter
@@ -31,7 +32,8 @@ from .verification import (FIELDS, TITLES, comparable, manual_confirmation, manu
 
 INVOICE_STATUSES = {"available", "reserved", "submitted", "reimbursed", "returned"}
 OCCUPIED_STATUSES = {"reserved", "submitted", "reimbursed"}
-MAIL_FILE_PRIORITY = {".pdf": 0, ".ofd": 1, ".png": 2, ".jpg": 2, ".jpeg": 2, ".xml": 3}
+FILE_FORMAT_PRIORITY = {".pdf": 0, ".ofd": 1, ".png": 2, ".jpg": 2, ".jpeg": 2, ".xml": 3}
+LAYOUT_FORMATS = {".pdf", ".ofd", ".png", ".jpg"}
 MAIL_ORIGINALS = ".invoice-mail"
 WORKSPACE_DATABASE = ".invoice-workbench"
 INVOICE_INDEX = "invoices.json"
@@ -39,6 +41,49 @@ ARCHIVE_DIRECTORIES = {"objects", "history", "exports", "backups"}
 MAX_HISTORY_FILES = 50
 MAX_RECOVERED_SESSIONS = 5
 INTAKE_EXCLUDED_DIRECTORIES = {".git", ".venv", "node_modules", "__pycache__", MAIL_ORIGINALS, WORKSPACE_DATABASE}
+
+
+def file_priority(entry) -> int:
+    path = entry["path"] if isinstance(entry, dict) else entry
+    return FILE_FORMAT_PRIORITY.get(file_format(path), 9)
+
+
+def sort_files(files: list[dict]) -> list[dict]:
+    return sorted(files, key=file_priority)
+
+
+def export_files(files: list[dict]) -> list[dict]:
+    """仅保留最高优先级的版式原件用于导出（PDF > OFD > 图片 > XML）。"""
+    if not files:
+        return []
+    ordered = sort_files(files)
+    best = file_priority(ordered[0])
+    return [file for file in ordered if file_priority(file) == best]
+
+
+def _mail_message_key(row: dict):
+    if row.get("imap_uid") or row.get("message_id"):
+        return tuple(row.get(key) for key in ("mailbox", "imap_host", "imap_port", "folder",
+                                              "imap_uidvalidity", "imap_uid", "message_id"))
+
+
+def _mail_row_metadata(row: dict) -> dict:
+    return {key: value for key, value in row.items()
+            if key not in {"attachment", "error", "name", "payload", "mail_evidence", "mail_digest",
+                           "mail_hint", "mail_review", "mail_retry", "mail_context"}}
+
+
+def _ofd_reference_summary(evidence: dict) -> str:
+    parts = []
+    if number := evidence.get("number"):
+        parts.append(f"票号 {number}")
+    if dt := evidence.get("date"):
+        parts.append(f"日期 {dt}")
+    if amount := evidence.get("amount_cents"):
+        parts.append(f"金额 ¥{yuan(amount)}")
+    if buyer := evidence.get("buyer_name"):
+        parts.append(f"抬头 {buyer}")
+    return "同邮件 OFD 参考：" + "，".join(parts) if parts else "同邮件含结构完整的 OFD 参考文件"
 
 
 def _is_legacy_database(directory):
@@ -239,8 +284,9 @@ class Store:
         self.lock_id = uid()
         self.mutex = threading.RLock()
         self.closed = False
-        # 本次邮件归档事务新建的文件；取消时只回删这些文件，绝不触碰既有原件。
+        # 本次归档事务新建与被替换的文件；取消时回删新建文件，提交后清理无引用的旧归档文件。
         self._transaction_created = None
+        self._transaction_replaced = None
         self.guard = WriterGuard(self.root / ".invoice-writer.lock")
         try:
             if self.lock_path.exists():
@@ -402,9 +448,11 @@ class Store:
             occupied = self.occupied()
             duplicates = self.duplicate_ids()
             for i in data["invoices"]:
+                i["files"] = sort_files(i["files"])
                 i["batch_id"] = occupied.get(i["id"])
                 i["company_match"] = company_matches(i, data["company"])
                 i["duplicate"] = i["id"] in duplicates
+                i["missing_files"] = [f["id"] for f in i["files"] if not self._original_exists(f)]
             data["data_directory"] = str(self.root)
             return data
 
@@ -550,9 +598,20 @@ class Store:
                 or (path.exists() and (not path.is_dir() or is_directory_link(path)))):
             raise UserError("资料库内部目录无效或包含链接，已停止初始化。")
 
+    def _objects_directory(self) -> Path:
+        directory = self.root / "objects"
+        try:
+            linked = is_directory_link(directory)
+        except FileNotFoundError:
+            linked = False
+        if linked or directory.resolve() != directory:
+            raise UserError("工作区归档目录包含链接，已停止访问原件。")
+        return directory
+
     def _object_path(self, relative: str) -> Path:
+        base = self._objects_directory()
         path = (self.root / relative).resolve()
-        if not path.is_relative_to((self.root / "objects").resolve()):
+        if path == base or not path.is_relative_to(base):
             raise UserError("原件路径无效，请检查工作区索引。")
         return path
 
@@ -570,6 +629,113 @@ class Store:
                 raise UserError("请配置发票资料库路径。")
             return self._library_path(self.library, file["path"])
         return self._object_path(file["path"])
+
+    def _original_exists(self, file) -> bool:
+        try:
+            return self._original_path(file).is_file()
+        except (UserError, OSError):
+            return False
+
+    def _referenced_original_paths(self, *, exclude_invoice_ids: set[str] | None = None,
+                                   exclude_file_pairs: set[tuple[str, str]] | None = None) -> set[Path]:
+        excluded_ids = exclude_invoice_ids or set()
+        excluded_pairs = exclude_file_pairs or set()
+        paths = set()
+        for item in self.data["invoices"]:
+            if item["id"] in excluded_ids:
+                continue
+            for file in item["files"]:
+                if (item["id"], file["id"]) in excluded_pairs:
+                    continue
+                try:
+                    paths.add(self._original_path(file))
+                except UserError:
+                    pass
+        for batch in self.data["batches"]:
+            for item in batch["items"]:
+                for file in item["files"]:
+                    try:
+                        paths.add(self._original_path(file))
+                    except UserError:
+                        pass
+        for report in self.data["import_runs"]:
+            for row in report["items"]:
+                if file := row.get("mail_object"):
+                    try:
+                        paths.add(self._original_path(file))
+                    except UserError:
+                        pass
+        for review in self.data.get("mail_reviews", {}).values():
+            if file := review.get("review_object"):
+                try:
+                    paths.add(self._original_path(file))
+                except UserError:
+                    pass
+        return paths
+
+    def _validate_deletable_file(self, file: dict, *, allow_library: bool = False) -> tuple[Path, str] | None:
+        is_library = file.get("storage") == "library"
+        if is_library and not allow_library:
+            return None
+        try:
+            path = self._original_path(file)
+        except UserError:
+            return None
+        base = self.library if is_library else self._objects_directory()
+        if base is None or not path.is_relative_to(base):
+            return None
+        if path.is_symlink() or any(is_directory_link(parent) for parent in path.parents if parent.is_relative_to(base)):
+            raise UserError(f"原件路径包含符号链接，已停止删除：{path.name}")
+        if not path.is_file():
+            return None
+        try:
+            if fingerprint(path.read_bytes()) != file["hash"]:
+                return None
+        except OSError as exc:
+            raise UserError(f"无法读取待清理原件，请关闭相关程序后重试：{path.name}") from exc
+        try:
+            check_delete_access(path)
+        except OSError as exc:
+            raise UserError(f"原件文件被其他程序占用，请关闭预览或阅读器后重试：{path.name}") from exc
+        return path, file["hash"]
+
+    def _permanent_delete_files(self, targets: list[tuple[Path, str]]) -> int:
+        if not targets:
+            return 0
+        referenced = self._referenced_original_paths()
+        removed = 0
+        seen = set()
+        for path, digest in targets:
+            if path in seen or path in referenced:
+                continue
+            seen.add(path)
+            if path.resolve() != path or not path.is_file() or path.is_symlink():
+                continue
+            try:
+                if fingerprint(path.read_bytes()) != digest:
+                    continue
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def _cleanup_replaced_objects(self, replaced_files: list[dict]) -> int:
+        """事务提交后清理被 PDF 自动升级替换且已无任何引用的托管原件（objects/）。"""
+        if not replaced_files:
+            return 0
+        with self.mutex:
+            self._check()
+            targets = []
+            for file in replaced_files:
+                if file.get("storage") == "library":
+                    continue
+                try:
+                    path = self._original_path(file)
+                except UserError:
+                    continue
+                targets.append((path, file["hash"]))
+            return self._permanent_delete_files(targets)
 
     def _write_original(self, destination, data):
         with destination.open("xb") as f:
@@ -681,8 +847,9 @@ class Store:
                                        MAIL_ORIGINALS if original.suffix.lower() == ".eml" else "")
 
     def _ingest(self, index, name, data, digest, source, local_path=None, *, analyze_only=False, extracted=None,
-                mail_target=None, replace_mail_original=False):
+                mail_target=None, replace_layout=False, ofd_reference=None):
         suffix = Path(name).suffix.lower()
+        fmt = file_format(name)
         if extracted is not None and not analyze_only:
             index.evidence[digest, suffix] = extracted
         existing = (index.analyses if analyze_only else index.originals).get(digest)
@@ -712,17 +879,26 @@ class Store:
                 for field in FIELDS:
                     if not existing.get(field) and extracted.get(field):
                         existing[field] = extracted[field]
+            existing["files"] = sort_files(existing["files"])
             self._verify(existing, cache=index.evidence, index=index)
             index.update_identity(existing)
             return "duplicates", existing["id"]
         if extracted is None:
             extracted = extract(data, suffix)
+            if not analyze_only:
+                index.evidence[digest, suffix] = extracted
         if analyze_only:
             extracted = {key: value for key, value in extracted.items() if key != "raw_text"}
         new = {"id": uid(), "number": "", "code": "", "date": "", "buyer_name": "", "buyer_tax_id": "",
                "seller_name": "", "amount_cents": 0, "note": "", "reviewed": False, "archived": False, "created": now(),
                "files": [], "sources": [source], **extracted}
-        new.update(reimbursement_status="available", active_batch_id=None, status_events=[])
+        new.update(reimbursement_status="available", active_batch_id=None, status_events=[],
+                   warnings=list(extracted["warnings"]))
+        if ofd_reference is not None:
+            new["mail_ofd_reference"] = ofd_reference
+            for field, value in ofd_reference["fields"].items():
+                if not new.get(field):
+                    new[field] = value
         key = _record_identity(new)
         target = mail_target if mail_target is not None else index.match_identity(key)
         conflicting_target = None
@@ -730,11 +906,28 @@ class Store:
                 and any(item["id"] != new["id"] and _record_identity(item) for item in index.matching_invoices(probe))):
             # 未确认 OCR 记录不抢占已核验记录，但必须提示同票号可能重复。
             new["warnings"].append(SUSPECT_DUPLICATE_WARNING)
-        if target and not replace_mail_original and _conflicting_fields(new, target):
+        if target and not replace_layout and _conflicting_fields(new, target):
             new["warnings"].append("与已存在的同票号记录字段冲突，已停止选用；请修正字段或移出错误记录。")
             new["duplicate_of"] = target["id"]
             conflicting_target = target
             target = None
+        if target and not analyze_only and mail_target is None:
+            unoccupied = target.get("reimbursement_status") not in OCCUPIED_STATUSES and not target.get("archived")
+            pdfs = [file for file in target["files"] if file_format(file["path"]) == ".pdf"]
+            has_lower_layout = any(file_format(f["path"]) in LAYOUT_FORMATS - {".pdf"} for f in target["files"])
+            if (unoccupied and fmt == ".ofd"
+                    and not new.get("warnings") and not new.get("ocr_unconfirmed")
+                    and not new.get("multiple_invoice_identifiers")
+                    and not any(new.get(field) and not target.get(field) for field in FIELDS)
+                    and any(self._verify_layout(index, target, file) for file in pdfs)):
+                if source not in target["sources"]:
+                    target["sources"].append(source)
+                return "duplicates", target["id"]
+            # 已有 OFD/图片且尚无可用 PDF 时，新导入的合格 PDF 自动升级替换旧版式原件。
+            if unoccupied and fmt == ".pdf" and has_lower_layout and not any(
+                    self._verify_layout(index, target, file) for file in pdfs):
+                replace_layout = (self._verify_incoming_layout(index, name, data, digest, extracted)["passed"]
+                                  and self._layout_preserves_fields(index, target, extracted))
         recipient = target if target is not None else new
         if analyze_only:
             recipient.setdefault("mail_xml", []).append(
@@ -753,10 +946,12 @@ class Store:
                 file["storage"] = "library"
             if extracted.get("recognition_version"):
                 file["recognition"] = extracted
-            if replace_mail_original:
-                self._replace_mail_original(index, recipient, new)
+            if replace_layout:
+                self._replace_layout_originals(index, recipient, new)
             recipient["files"].append(file)
-            index.evidence[digest, suffix] = extracted
+            recipient["files"] = sort_files(recipient["files"])
+            if ofd_reference is not None:
+                recipient["mail_ofd_reference"] = ofd_reference
         if conflicting_target and conflicting_target.get("reimbursement_status") not in OCCUPIED_STATUSES:
             conflicting_target["warnings"].append("发现同票号的冲突文件，请检查新导入记录。")
         if target:
@@ -782,12 +977,13 @@ class Store:
                 "duplicate_files": [], "items": []}
 
     def _record_import(self, index, report, row, payload, digest, source, name, local_path=None, *,
-                       mail_attachment=False, extracted=None, mail_target=None, replace_mail_original=False):
+                       mail_attachment=False, extracted=None, mail_target=None, replace_layout=False,
+                       ofd_reference=None):
         suffix = Path(name).suffix.lower()
         analyze_only = mail_attachment and suffix == ".xml"
         outcome, invoice_id = self._ingest(index, name, payload, digest, source, local_path,
                                           analyze_only=analyze_only, extracted=extracted, mail_target=mail_target,
-                                          replace_mail_original=replace_mail_original)
+                                          replace_layout=replace_layout, ofd_reference=ofd_reference)
         report[outcome] += 1
         entry = {**row, "result": outcome, "invoice_id": invoice_id}
         if analyze_only:
@@ -806,7 +1002,7 @@ class Store:
         report["items"].append({**row, "result": "note", "detail": note})
 
     def _save_import_report(self, report):
-        invoice_rows = [row for row in report["items"] if row.get("invoice_id")]
+        invoice_rows = [row for row in report["items"] if row.get("invoice_id") and row.get("result") != "note"]
         if invoice_rows:
             conflicts = self.duplicate_ids()
             invoices = {i["id"]: i for i in self.data["invoices"]}
@@ -824,32 +1020,58 @@ class Store:
     def _mail_archive_target(self, index, key):
         if cached := index.mail_targets.get(key):
             item, file = cached
-            if index.cached_file(self._original_path(file), file["hash"])[2] is not None:
-                return item, True
+            if self._verify_layout(index, item, file):
+                return item, file
             index.mail_targets.pop(key, None)
         pending = None
         for item in index.matching_invoices(key):
             for file in item["files"]:
                 if file_format(file["path"]) == ".xml":
                     continue
-                candidate = {**item, "files": [file], "mail_xml": (), "ocr_unconfirmed": False}
-                if verify_record(candidate, lambda entry: index.read_original(self, entry),
-                                 cache=index.evidence)["passed"]:
+                if self._verify_layout(index, item, file):
                     index.mail_targets[key] = item, file
-                    return item, True
+                    return item, file
             if pending is None and _protects_identity(item):
                 pending = item
-        return pending, False
+        return pending, None
+
+    def _verify_layout(self, index, item, file):
+        candidate = {**item, "files": [file], "mail_xml": (), "ocr_unconfirmed": False}
+        return verify_record(candidate, lambda entry: index.read_original(self, entry), cache=index.evidence)["passed"]
 
     @staticmethod
-    def _replace_mail_original(index, target, new):
+    def _verify_incoming_layout(index, name, payload, digest, evidence):
+        candidate = {"amount_cents": 0, **evidence, "files": [{"name": name, "hash": digest}]}
+        return verify_record(candidate, lambda _: (Path(name), payload), cache=index.evidence)
+
+    def _layout_preserves_fields(self, index, target, evidence):
+        missing = {field for field in FIELDS if target.get(field) and not evidence.get(field)}
+        if not missing:
+            return True
+        for file in target["files"]:
+            if file_format(file["path"]) != ".xml":
+                continue
+            try:
+                parsed = original_evidence(file, lambda entry: index.read_original(self, entry), cache=index.evidence)
+            except (UserError, OSError):
+                continue
+            if not parsed.get("warnings") and not parsed.get("multiple_invoice_identifiers"):
+                missing.difference_update({field for field in missing
+                                           if parsed.get(field) and same_field(field, target[field], parsed[field])})
+        return not missing
+
+    def _replace_layout_originals(self, index, target, new):
         retained = []
         for file in target["files"]:
             if file_format(file["path"]) == ".xml":
                 retained.append(file)
             else:
                 index.remove_file(target, file["hash"])
+                if self._transaction_replaced is not None:
+                    self._transaction_replaced.append(dict(file))
         target["files"] = retained
+        target.pop("manual_verification", None)
+        target.pop("mail_ofd_reference", None)
         for field in FIELDS:
             target[field] = new[field] or (target.get(field, new[field]) if retained else new[field])
         for field in ("ocr_unconfirmed", "raw_text", "method", "recognition_version"):
@@ -1026,24 +1248,27 @@ class Store:
         scans[scope] = {"policy": policy, "uidvalidity": validity, "messages": messages}
         self.data["schema"] = 6
 
-    def _record_mail_payload(self, index, report, row, payload, digest, source, name, evidence, *, online=False):
+    def _record_mail_payload(self, index, report, row, payload, digest, source, name, evidence, *,
+                             online=False, same_mail_ofd=None):
         if evidence.get("multiple_invoice_identifiers"):
             raise UserError(MULTIPLE_INVOICE_IDENTIFIERS_WARNING)
-        if not (key := identity(evidence)):
-            raise UserError("无法可靠确认发票号码或代码。" + " ".join(evidence["warnings"]))
         suffix = file_format(name)
+        ofd_reference = None
+        key = identity(evidence)
+        if not key:
+            raise UserError("无法可靠确认发票号码或代码。" + " ".join(evidence["warnings"]))
         titled = bool(evidence.get("mail_invoice_title") or has_invoice_title(evidence))
         if suffix != ".xml":
             index.evidence.setdefault((digest, Path(name).suffix.lower()), evidence)
-        target, usable = self._mail_archive_target(index, key)
+        target, verified_file = self._mail_archive_target(index, key)
         conflicts = _conflicting_fields(target, evidence) if target is not None else []
         if suffix == ".xml":
-            if online and not usable:
+            if online and not verified_file:
                 raise UserError("邮件 XML 待补充可核验的发票原件。")
             if conflicts or evidence["warnings"]:
                 detail = f"同票字段冲突（{'、'.join(conflicts)}）。" if conflicts else " ".join(evidence["warnings"])
                 raise UserError(detail)
-            if usable:
+            if verified_file:
                 # 邮件 XML 仅补充能够由现有原件支持的税号及发票代码。
                 evidence = {**evidence}
                 for field in ("buyer_tax_id", "code"):
@@ -1051,34 +1276,51 @@ class Store:
                         evidence.pop(field, None)
             return self._record_import(index, report, row, payload, digest, source, name,
                                        mail_attachment=True, extracted=evidence, mail_target=target)
-        if usable:
+        if verified_file:
             if conflicts:
                 raise UserError(f"同票字段冲突（{'、'.join(conflicts)}）。")
-            # 同封邮件已有合格 PDF 时跳过 OFD 是既有策略，保留这条明确路径。
+            editable = target.get("reimbursement_status") not in OCCUPIED_STATUSES and not target.get("archived")
+            prefer_pdf = suffix == ".pdf" and file_format(verified_file["path"]) != ".pdf"
+            adds_fields = suffix == ".ofd" and any(evidence.get(field) and not target.get(field) for field in FIELDS)
+            if (editable and (prefer_pdf or adds_fields) and (titled or not online)
+                    and self._verify_incoming_layout(index, name, payload, digest, evidence)["passed"]):
+                return self._record_import(
+                    index, report, row, payload, digest, source, name,
+                    mail_attachment=True, extracted=evidence, mail_target=target,
+                    replace_layout=prefer_pdf and self._layout_preserves_fields(index, target, evidence),
+                )
             if evidence.get("mail_ofd_skipped") or not (evidence.get("warnings") or evidence.get("ocr_unconfirmed")):
                 return self._record_mail_duplicate(report, row, target, source)
             # 新证据本身带字段缺失或核验异常警告时，不能静默当作无异常重复件。
             raise UserError("同票新证据存在核验异常：" + (" ".join(evidence["warnings"])
                                                         or "字段未通过自动核验，请核对原件。"))
-        if online and not titled:
-            # 标题缺失但同票号已有合格原件时已在上面按重复处理，两条路径结论一致。
-            raise UserError("候选原件缺少可确认的发票标题。")
-
+        has_layout = target and any(file_format(file["path"]) != ".xml" for file in target["files"])
         verified = None
+        ofd_match = None
         if online:
-            standalone = {"amount_cents": 0, **evidence, "files": [{"name": name, "hash": digest}]}
-            verified = verify_record(standalone, lambda _: (Path(name), payload), cache=index.evidence)
-            if not verified["passed"]:
-                raise UserError("候选原件尚未通过发票核验。" + " ".join(verified["issues"]))
+            verified = self._verify_incoming_layout(index, name, payload, digest, evidence)
+            if not (titled and verified["passed"]):
+                if not has_layout and not conflicts and same_mail_ofd is not None:
+                    ofd_match = same_mail_ofd(key, evidence)
+                if ofd_match is not None:
+                    ofd_data = ofd_match["evidence"]
+                    ofd_reference = {
+                        "file": ofd_match["file"],
+                        "fields": {field: ofd_data[field] for field in FIELDS if ofd_data.get(field)},
+                        "summary": _ofd_reference_summary(ofd_data),
+                    }
+                    row = {**row, "detail": f"已按同邮件 PDF 入库待核对。{ofd_reference['summary']}"}
+                elif not titled:
+                    raise UserError("候选原件缺少可确认的发票标题。")
+                else:
+                    raise UserError("候选原件尚未通过发票核验。" + " ".join(verified["issues"]))
 
         replace = False
         if target:
-            has_layout = any(file_format(file["path"]) != ".xml" for file in target["files"])
             if has_layout or not target["files"]:
                 if verified is None:
-                    standalone = {"amount_cents": 0, **evidence, "files": [{"name": name, "hash": digest}]}
-                    verified = verify_record(standalone, lambda _: (Path(name), payload), cache=index.evidence)
-                replace = verified["passed"] and not (conflicts and target["files"])
+                    verified = self._verify_incoming_layout(index, name, payload, digest, evidence)
+                replace = (verified["passed"] or ofd_reference is not None) and not (conflicts and target["files"])
                 if conflicts and not replace:
                     raise UserError(f"同票字段冲突（{'、'.join(conflicts)}）。")
                 if has_layout and not replace and index.originals.get(digest) is not target:
@@ -1087,13 +1329,15 @@ class Store:
                     row = {**row, "detail": f"先前邮件 XML 存在同票字段冲突（{'、'.join(conflicts)}），已按原件核验。"}
             elif conflicts:
                 raise UserError(f"同票字段冲突（{'、'.join(conflicts)}）。")
-        return self._record_import(index, report, row, payload, digest, source, name, mail_attachment=True,
-                                   extracted=evidence, mail_target=target, replace_mail_original=replace)
+        entry = self._record_import(index, report, row, payload, digest, source, name, mail_attachment=True,
+                                    extracted=evidence, mail_target=target, replace_layout=replace,
+                                    ofd_reference=ofd_reference)
+        if ofd_match is not None:
+            ofd_match["consume"](entry["invoice_id"])
+        return entry
 
-    def _import_mail_row(self, index, report, row, *, local_eml=None):
-        metadata = {key: value for key, value in row.items()
-                    if key not in {"attachment", "error", "name", "payload", "mail_evidence", "mail_digest",
-                                   "mail_hint", "mail_review", "mail_retry", "mail_context"}}
+    def _import_mail_row(self, index, report, row, *, local_eml=None, same_mail_ofd=None):
+        metadata = _mail_row_metadata(row)
         name = row.get("name", row["file"])
         error = row.get("error")
         payload = extracted = None
@@ -1128,7 +1372,7 @@ class Store:
                     if not related:
                         return
                 return self._record_mail_payload(index, report, metadata, payload, digest, source, name, extracted,
-                                                 online=local_eml is None)
+                                                 online=local_eml is None, same_mail_ofd=same_mail_ofd)
             except (UserError, OSError) as exc:
                 error = str(exc)
                 if (local_eml is None and payload is not None and extracted and
@@ -1147,9 +1391,8 @@ class Store:
         # 文字层已带冲突/金额告警时不能按“无异常重复件”跳过，否则告警会被静默吞掉。
         if (expected and not text.get("multiple_invoice_identifiers") and has_required_fields(text)
                 and not text.get("warnings")):
-            _, usable = self._mail_archive_target(index, expected)
-            if usable:
-                # 同封邮件已有合格 PDF：OFD 不再跑 OCR，直接按重复处理。
+            target, verified_file = self._mail_archive_target(index, expected)
+            if verified_file and not any(text.get(field) and not target.get(field) for field in FIELDS):
                 return {**text, "mail_ofd_skipped": True}
         observed = index.evidence.get((digest, ".ofd"))
         if observed is None:
@@ -1168,7 +1411,53 @@ class Store:
     def _import_mail_files(self, index, report, rows, progress=None, *, local_eml=None, cancelled=None):
         first = len(report["items"])
         positions = []
-        ordered = sorted(enumerate(rows), key=lambda entry: MAIL_FILE_PRIORITY.get(_mail_file_suffix(entry[1]), 0))
+        ordered = sorted(enumerate(rows), key=lambda entry: FILE_FORMAT_PRIORITY.get(_mail_file_suffix(entry[1]), 0))
+        ofd_rows_by_message = {}
+        if local_eml is None:
+            for position, row in ordered:
+                if (row.get("payload") and not (row.get("error") or row.get("mail_review"))
+                        and _mail_file_suffix(row) == ".ofd"):
+                    msg_key = _mail_message_key(row)
+                    if msg_key is not None:
+                        ofd_rows_by_message.setdefault(msg_key, []).append((position, row))
+        ofd_evidence_cache = {}
+        consumed_ofds = {}
+
+        def same_mail_ofd_lookup(msg_key):
+            candidates = ofd_rows_by_message.get(msg_key)
+            if not candidates:
+                return None
+
+            def lookup(pdf_key, pdf_evidence):
+                for ofd_pos, ofd_row in candidates:
+                    if ofd_pos in consumed_ofds:
+                        continue
+                    if ofd_pos not in ofd_evidence_cache:
+                        try:
+                            ofd_payload, _ = index.read_staged(ofd_row["payload"], ofd_row.get("mail_digest"))
+                            text = ofd_row.get("mail_evidence")
+                            if text is None:
+                                text = inspect_mail_document(ofd_payload, ".ofd", allow_ocr=True)[0]
+                            ofd_evidence_cache[ofd_pos] = text
+                        except (UserError, OSError):
+                            ofd_evidence_cache[ofd_pos] = None
+                    ofd_ev = ofd_evidence_cache[ofd_pos]
+                    if not ofd_ev or ofd_ev.get("multiple_invoice_identifiers") or ofd_ev.get("warnings"):
+                        continue
+                    ofd_key = identity(ofd_ev)
+                    if pdf_key != ofd_key or not has_required_fields(ofd_ev):
+                        continue
+                    if _conflicting_fields(pdf_evidence, ofd_ev):
+                        continue
+                    return {
+                        "file": ofd_row.get("name", ofd_row["file"]),
+                        "evidence": ofd_ev,
+                        "consume": lambda invoice_id, pos=ofd_pos: consumed_ofds.__setitem__(pos, invoice_id),
+                    }
+                return None
+
+            return lookup
+
         for number, (position, row) in enumerate(ordered, 1):
             if cancelled is not None and cancelled.is_set():
                 raise CollectionCancelled()
@@ -1178,7 +1467,14 @@ class Store:
                 if cancelled is not None and cancelled.is_set():
                     raise CollectionCancelled()
             previous = len(report["items"])
-            self._import_mail_row(index, report, row, local_eml=local_eml)
+            if position in consumed_ofds:
+                self._record_import_note(report, {**_mail_row_metadata(row), "invoice_id": consumed_ofds[position]},
+                                         "同封邮件已优先保留 PDF 原件并附注 OFD 参考字段，未保存 OFD 文件。")
+            else:
+                lookup = same_mail_ofd_lookup(_mail_message_key(row)) if (
+                    local_eml is None and _mail_file_suffix(row) == ".pdf"
+                ) else None
+                self._import_mail_row(index, report, row, local_eml=local_eml, same_mail_ofd=lookup)
             if len(report["items"]) > previous:
                 positions.append(position)
         report["items"][first:] = [entry for _, entry in sorted(zip(positions, report["items"][first:], strict=True))]
@@ -1194,9 +1490,11 @@ class Store:
         # 无锁快速取消检查：排队等待写入锁前即可退出。
         if cancelled is not None and cancelled.is_set():
             raise CollectionCancelled()
+        replaced = []
         with self.mutex:
             created = []
             self._transaction_created = created
+            self._transaction_replaced = replaced
             try:
                 with self.change(revision):
                     # 取消可能发生在等待写入锁期间，进入事务后必须再次确认。
@@ -1230,7 +1528,9 @@ class Store:
                 raise
             finally:
                 self._transaction_created = None
+                self._transaction_replaced = None
         self._release_review_files()
+        self._cleanup_replaced_objects(replaced)
         return result
 
     def import_folder(self, revision: int, directory: str, recursive: bool = False, progress=None) -> dict:
@@ -1280,74 +1580,82 @@ class Store:
             return result
         source_hashes = {}
         skipped_eml = 0
-        with self.change(revision):
-            lookup = _ImportIndex(self.data["invoices"])
-            for number, path in enumerate(sorted(files), 1):
-                if progress:
-                    progress(f"正在核验本地文件 {number} / {len(files)}…")
-                row = {"file": str(path.relative_to(directory) if directory else path)}
-                try:
-                    resolved = path.resolve()
-                    if path.is_symlink() or (directory and not resolved.is_relative_to(directory)):
-                        raise UserError("跳过符号链接或导入目录外的文件。")
-                    if self._is_intake_excluded(resolved.parent):
-                        raise UserError("跳过工作区内部的归档文件。")
-                    suffix = path.suffix.lower()
-                    if suffix not in SUPPORTED | {".eml"}:
-                        raise UserError("此文件格式不受支持。")
-                    # .eml 只是容器，42MB 的邮件也可能夹带一张有效小发票；容器按邮箱单封
-                    # 上限校验，解包后的附件再逐个执行 20MB 限制。
-                    if path.stat().st_size > (MAX_MESSAGE_BYTES if suffix == ".eml" else MAX_BYTES):
-                        raise UserError("邮件文件超过 80 MB。" if suffix == ".eml" else "文件超过 20 MB。")
-                    data = path.read_bytes()
-                    if suffix == ".eml":
-                        attachments = eml_attachments(data)
-                        rows = []
-                        for attachment in attachments:
-                            attachment_row = {"file": f"{row['file']} / {attachment['name']}",
-                                              "name": attachment["name"], "payload": attachment["payload"]}
-                            if attachment["oversized"]:
-                                # payload 只用于核验；导入记录要写入索引 JSON，不能保留 bytes。
-                                metadata = {key: value for key, value in attachment_row.items()
-                                            if key not in {"name", "payload"}}
-                                self._record_import_error(result, metadata, "文件超过 20 MB。")
+        replaced = []
+        with self.mutex:
+            self._transaction_replaced = replaced
+            try:
+                with self.change(revision):
+                    lookup = _ImportIndex(self.data["invoices"])
+                    ordered_files = sorted(files, key=lambda path: (file_priority(path), path))
+                    for number, path in enumerate(ordered_files, 1):
+                        if progress:
+                            progress(f"正在核验本地文件 {number} / {len(files)}…")
+                        row = {"file": str(path.relative_to(directory) if directory else path)}
+                        try:
+                            resolved = path.resolve()
+                            if path.is_symlink() or (directory and not resolved.is_relative_to(directory)):
+                                raise UserError("跳过符号链接或导入目录外的文件。")
+                            if self._is_intake_excluded(resolved.parent):
+                                raise UserError("跳过工作区内部的归档文件。")
+                            suffix = path.suffix.lower()
+                            if suffix not in SUPPORTED | {".eml"}:
+                                raise UserError("此文件格式不受支持。")
+                            # .eml 只是容器，42MB 的邮件也可能夹带一张有效小发票；容器按邮箱单封
+                            # 上限校验，解包后的附件再逐个执行 20MB 限制。
+                            if path.stat().st_size > (MAX_MESSAGE_BYTES if suffix == ".eml" else MAX_BYTES):
+                                raise UserError("邮件文件超过 80 MB。" if suffix == ".eml" else "文件超过 20 MB。")
+                            data = path.read_bytes()
+                            if suffix == ".eml":
+                                attachments = eml_attachments(data)
+                                rows = []
+                                for attachment in attachments:
+                                    attachment_row = {"file": f"{row['file']} / {attachment['name']}",
+                                                      "name": attachment["name"], "payload": attachment["payload"]}
+                                    if attachment["oversized"]:
+                                        # payload 只用于核验；导入记录要写入索引 JSON，不能保留 bytes。
+                                        metadata = {key: value for key, value in attachment_row.items()
+                                                    if key not in {"name", "payload"}}
+                                        self._record_import_error(result, metadata, "文件超过 20 MB。")
+                                    else:
+                                        rows.append(attachment_row)
+                                if rows:
+                                    self._import_mail_files(lookup, result, rows, local_eml=path)
+                                if not attachments:
+                                    skipped_eml += 1
                             else:
-                                rows.append(attachment_row)
-                        if rows:
-                            self._import_mail_files(lookup, result, rows, local_eml=path)
-                        if not attachments:
-                            skipped_eml += 1
-                    else:
-                        digest = fingerprint(data)
-                        local = resolved if self.library and resolved.is_relative_to(self.library) else None
-                        self._record_import(lookup, result, row, data, digest, str(path), path.name, local)
-                        if directory:
-                            source_hashes.setdefault(digest, []).append(path)
-                except (UserError, OSError) as exc:
-                    self._record_import_error(result, row, exc)
-            if skipped_eml:
-                # 日常邮件没有发票附件属于常态，汇总成一条提示，避免逐封刷屏。
-                self._record_import_note(result, {"file": "本地 EML"},
-                                         f"{skipped_eml} 封邮件未发现支持的发票附件，已跳过。")
-            conflicts = self.duplicate_ids()
-            for item in self.data["invoices"]:
-                if item["id"] in conflicts:
-                    continue
-                for file in item["files"]:
-                    digest = file["hash"]
-                    paths = source_hashes.get(digest, ())
-                    if len(paths) < 2:
-                        continue
-                    candidates = [p for p in paths if file_format(p) == file_format(file["path"])]
-                    if not candidates:
-                        continue
-                    keep = candidates[0]
-                    if file.get("storage") == "library":
-                        # 引用只能更新为同一资料库内的路径。
-                        keep = next((p for p in candidates if p.is_relative_to(self.library)), keep)
-                    result["duplicate_files"].extend({"keep": str(keep), "remove": str(path), "hash": digest}
-                                                     for path in paths if path != keep)
-            self._save_import_report(result)
+                                digest = fingerprint(data)
+                                local = resolved if self.library and resolved.is_relative_to(self.library) else None
+                                self._record_import(lookup, result, row, data, digest, str(path), path.name, local)
+                                if directory:
+                                    source_hashes.setdefault(digest, []).append(path)
+                        except (UserError, OSError) as exc:
+                            self._record_import_error(result, row, exc)
+                    if skipped_eml:
+                        # 日常邮件没有发票附件属于常态，汇总成一条提示，避免逐封刷屏。
+                        self._record_import_note(result, {"file": "本地 EML"},
+                                                 f"{skipped_eml} 封邮件未发现支持的发票附件，已跳过。")
+                    conflicts = self.duplicate_ids()
+                    for item in self.data["invoices"]:
+                        if item["id"] in conflicts:
+                            continue
+                        for file in item["files"]:
+                            digest = file["hash"]
+                            paths = source_hashes.get(digest, ())
+                            if len(paths) < 2:
+                                continue
+                            candidates = [p for p in paths if file_format(p) == file_format(file["path"])]
+                            if not candidates:
+                                continue
+                            keep = candidates[0]
+                            if file.get("storage") == "library":
+                                # 引用只能更新为同一资料库内的路径。
+                                keep = next((p for p in candidates if p.is_relative_to(self.library)), keep)
+                            result["duplicate_files"].extend({"keep": str(keep), "remove": str(path), "hash": digest}
+                                                             for path in paths if path != keep)
+                    self._save_import_report(result)
+            finally:
+                self._transaction_replaced = None
+        self._cleanup_replaced_objects(replaced)
         return result
 
     def review(self, revision: int, invoice_id: str, fields: dict, *, confirm_manual: bool = False):
@@ -1458,8 +1766,10 @@ class Store:
             self._check()
             duplicates = self.duplicate_ids()
             company = self.data["company"]
-            available = [item for item in self.data["invoices"] if eligible_invoice(
-                item, company_match=company_matches(item, company), duplicate=item["id"] in duplicates)]
+            available = [item for item in self.data["invoices"]
+                         if all(self._original_exists(file) for file in item["files"])
+                         and eligible_invoice(item, company_match=company_matches(item, company),
+                                              duplicate=item["id"] in duplicates)]
             return choose_invoices(available, money(target), force_ids, exclude_ids)
 
     def create_batch(self, revision: int, ids: list[str], target: str, declared: str, request_id: str) -> str:
@@ -1532,14 +1842,20 @@ class Store:
     def original(self, file: dict) -> Path:
         return self._read_original(file)[0]
 
-    def export(self, batch_id: str, destination: str | Path | None = None) -> Path:
+    def export(self, batch_id: str, destination: str | Path | None = None, *, all_originals: bool = False) -> Path:
         """Build the ZIP atomically, either in the workspace or at the caller's path."""
         with self.mutex:
             self._check()
             batch = self.batch(batch_id)
             if batch["status"] == "cancelled":
                 raise UserError("已取消批次不能导出。")
-            originals = [(n, item, f, self.original(f)) for n, item in enumerate(batch["items"], 1) for f in item["files"]]
+            chosen = {
+                item["id"]: (item["files"] if all_originals else export_files(item["files"]))
+                for item in batch["items"]
+            }
+            originals = [(n, item, f, self.original(f))
+                         for n, item in enumerate(batch["items"], 1)
+                         for f in chosen[item["id"]]]
             csv_buffer = io.StringIO(newline="")
             writer = csv.writer(csv_buffer)
             writer.writerow(["序号", "发票号码", "发票代码", "开票日期", "购买方", "购买方税号", "价税合计", "文件数"])
@@ -1547,7 +1863,7 @@ class Store:
             ordered = sorted(batch["items"], key=lambda item: (item.get("date", ""), item.get("number", ""), item["id"]))
             for n, item in enumerate(ordered, 1):
                 writer.writerow([n, csv_cell(item["number"]), csv_cell(item["code"]), item["date"], csv_cell(item["buyer_name"]),
-                                 csv_cell(item["buyer_tax_id"]), yuan(item["amount_cents"]), len(item["files"])])
+                                 csv_cell(item["buyer_tax_id"]), yuan(item["amount_cents"]), len(chosen[item["id"]])])
             if destination is None:
                 path = self.root / "exports" / f"batch-{batch_id}-{uid()}.zip"
             else:
@@ -1574,3 +1890,389 @@ class Store:
             finally:
                 temp.unlink(missing_ok=True)
             return path
+
+    def deletion_impact(self, invoice_ids: list[str]) -> dict:
+        """预览删除所选发票对磁盘原件与历史批次的影响（只读）。"""
+        with self.mutex:
+            self._check()
+            unique_ids = list(dict.fromkeys(invoice_ids))
+            if not unique_ids:
+                raise UserError("请先选择要删除的发票。")
+            items = [self.invoice(invoice_id) for invoice_id in unique_ids]
+            occupied = [item["id"] for item in items if item.get("reimbursement_status") in OCCUPIED_STATUSES]
+            remaining_refs = self._referenced_original_paths(exclude_invoice_ids=set(unique_ids))
+            deletable_files, batch_retained_files, missing_files = [], [], []
+            seen_deletable, seen_retained = set(), set()
+            has_library_files = False
+            for item in items:
+                for file in item["files"]:
+                    try:
+                        path = self._original_path(file)
+                    except UserError:
+                        missing_files.append(file["name"])
+                        continue
+                    if not path.is_file():
+                        missing_files.append(file["name"])
+                        continue
+                    if path in remaining_refs:
+                        if path not in seen_retained:
+                            seen_retained.add(path)
+                            batch_retained_files.append(path)
+                    else:
+                        if path not in seen_deletable:
+                            seen_deletable.add(path)
+                            deletable_files.append(path)
+                            if file.get("storage") == "library":
+                                has_library_files = True
+            return {
+                "count": len(items),
+                "occupied": occupied,
+                "deletable_files": deletable_files,
+                "batch_retained_files": batch_retained_files,
+                "missing_files": missing_files,
+                "has_library_files": has_library_files,
+            }
+
+    def delete_invoices(self, revision: int, invoice_ids: list[str], *, delete_library_files: bool = True) -> dict:
+        """彻底删除指定发票记录，并永久清理已无任何引用的原件文件。"""
+        unique_ids = list(dict.fromkeys(invoice_ids))
+        if not unique_ids:
+            raise UserError("请先选择要删除的发票。")
+        with self.mutex:
+            self._check()
+            if revision != self.data["revision"]:
+                raise UserError("页面资料已更新，请刷新后重试。")
+            items = [self.invoice(invoice_id) for invoice_id in unique_ids]
+            if any(item.get("reimbursement_status") in OCCUPIED_STATUSES for item in items):
+                raise UserError("存在已选入批次、已提交或已报销的发票，无法删除。请先将状态改为已退回或可用。")
+            id_set = set(unique_ids)
+            remaining_refs = self._referenced_original_paths(exclude_invoice_ids=id_set)
+            to_delete = []
+            seen_paths = set()
+            retained_count = 0
+            missing_count = 0
+            for item in items:
+                for file in item["files"]:
+                    try:
+                        path = self._original_path(file)
+                    except UserError:
+                        missing_count += 1
+                        continue
+                    if not path.is_file():
+                        missing_count += 1
+                        continue
+                    if path in remaining_refs:
+                        retained_count += 1
+                        continue
+                    if path in seen_paths:
+                        continue
+                    checked = self._validate_deletable_file(file, allow_library=delete_library_files)
+                    if checked is not None:
+                        seen_paths.add(path)
+                        to_delete.append(checked)
+            with self.change(revision):
+                self.data["invoices"] = [item for item in self.data["invoices"] if item["id"] not in id_set]
+            removed_files = self._permanent_delete_files(to_delete)
+            return {
+                "deleted": len(items),
+                "removed_files": removed_files,
+                "retained_for_batches": retained_count,
+                "missing_files": missing_count,
+            }
+
+    def archive_many(self, revision: int, invoice_ids: list[str], archived: bool) -> int:
+        """批量移出候选或恢复候选。"""
+        unique_ids = list(dict.fromkeys(invoice_ids))
+        if not unique_ids:
+            raise UserError("请先选择发票。")
+        with self.change(revision):
+            items = [self.invoice(invoice_id) for invoice_id in unique_ids]
+            if archived and any(item.get("reimbursement_status") in OCCUPIED_STATUSES for item in items):
+                raise UserError("存在已选入批次、已提交或已报销的发票，不能移出候选。请先将状态改为已退回或可用。")
+            updated = 0
+            for item in items:
+                if bool(item.get("archived")) != archived:
+                    item["archived"] = archived
+                    self._verify(item)
+                    updated += 1
+            return updated
+
+    def _read_replacement_source(self, new_path: str | Path, *, allow_xml: bool = False):
+        source = Path(new_path).expanduser().resolve()
+        if not source.is_file() or source.is_symlink():
+            raise UserError("所选文件不存在或无法读取。")
+        suffix = source.suffix.lower()
+        allowed = SUPPORTED if allow_xml else (SUPPORTED - {".xml"})
+        if suffix not in allowed:
+            raise UserError("请选择支持的发票原件（PDF、OFD、PNG 或 JPG）。")
+        if source.stat().st_size > MAX_BYTES:
+            raise UserError("单个文件不能超过 20 MB。")
+        data = source.read_bytes()
+        digest = fingerprint(data)
+        extracted = extract(data, suffix)
+        local = source if self.library and source.is_relative_to(self.library) else None
+        return source, suffix, data, digest, extracted, local
+
+    def _refresh_item_summary_from_files(self, item: dict, *, cache=None):
+        sources = []
+        for file in item["files"]:
+            try:
+                sources.append(original_evidence(file, self._read_original, cache=cache))
+            except (UserError, OSError):
+                continue
+        if sources:
+            item["raw_text"] = "\n\n".join(src.get("raw_text", "") for src in sources if src.get("raw_text"))[:30000]
+            item["method"] = " / ".join(dict.fromkeys(src["method"] for src in sources if src.get("method")))
+            item["warnings"] = [warning for src in sources for warning in src.get("warnings", [])]
+            for flag in ("ocr_unconfirmed", "multiple_invoice_identifiers"):
+                item[flag] = any(src.get(flag) for src in sources)
+            for field in FIELDS:
+                values = [src[field] for src in sources if src.get(field)]
+                if values and len({comparable(field, value) for value in values}) == 1:
+                    if not item.get(field) or not item.get("reviewed"):
+                        item[field] = values[0]
+        else:
+            item["raw_text"] = ""
+            item["warnings"] = []
+            item["ocr_unconfirmed"] = False
+            item["multiple_invoice_identifiers"] = False
+
+    def replace_original(self, revision: int, invoice_id: str, file_id: str | None, new_path: str | Path, *,
+                         delete_old_library_file: bool = False) -> dict:
+        """用新的本地原件（如 PDF）手动替换指定发票的既有原件（如 OFD），并清理无引用的旧原件。"""
+        with self.mutex:
+            self._check()
+            if revision != self.data["revision"]:
+                raise UserError("页面资料已更新，请刷新后重试。")
+            item = self.invoice(invoice_id)
+            if item.get("reimbursement_status") in OCCUPIED_STATUSES or item.get("archived"):
+                raise UserError("请先释放批次占用并保持在候选中，再替换原件。")
+            old_files = []
+            if file_id is not None:
+                target_file = next((file for file in item["files"] if file["id"] == file_id), None)
+                if target_file is None:
+                    raise UserError("找不到要替换的原件，请刷新后重试。")
+                old_files = [target_file]
+            elif item["files"]:
+                old_files = [file for file in item["files"] if file_format(file["path"]) != ".xml"] or list(item["files"])
+            allow_xml = bool(old_files) and all(file_format(f["path"]) == ".xml" for f in old_files)
+            source, suffix, data, digest, extracted, local = self._read_replacement_source(new_path, allow_xml=allow_xml)
+            if any(file["hash"] == digest and file["id"] not in {f["id"] for f in old_files} for file in item["files"]):
+                raise UserError("该发票已关联完全相同的原件文件。")
+            if any(file["hash"] == digest and self._original_exists(file) for file in old_files):
+                raise UserError("所选文件与当前原件内容完全相同，无需替换。")
+            current_key = identity(item)
+            new_key = identity(extracted)
+            if current_key and new_key and current_key != new_key:
+                raise UserError(f"所选文件的发票号码（{extracted.get('number', '')}）与当前记录（{item.get('number', '')}）不一致，已取消替换。")
+            if new_key and any(other["id"] != invoice_id and _protects_identity(other) and _record_identity(other) == new_key
+                               for other in self.data["invoices"]):
+                raise UserError("资料库中已存在同发票号码的其他记录，请核对后再替换。")
+            old_pairs = {(invoice_id, f["id"]) for f in old_files}
+            remaining_refs = self._referenced_original_paths(exclude_file_pairs=old_pairs)
+            to_delete = []
+            retained_for_batches = 0
+            for old in old_files:
+                try:
+                    old_path = self._original_path(old)
+                except UserError:
+                    continue
+                if not old_path.is_file():
+                    continue
+                if local is not None and old_path == local:
+                    continue
+                if old_path in remaining_refs:
+                    retained_for_batches += 1
+                    continue
+                checked = self._validate_deletable_file(old, allow_library=delete_old_library_file)
+                if checked is not None:
+                    to_delete.append(checked)
+            created = []
+            self._transaction_created = created
+            try:
+                with self.change(revision):
+                    target_item = self.invoice(invoice_id)
+                    if self.library:
+                        relative = (local.relative_to(self.library).as_posix() if local else
+                                    self._save_library_file(self.library, source.name, data, digest))
+                    else:
+                        relative = f"objects/{digest}{suffix}"
+                        self._ensure_original(self._object_path(relative), data, digest)
+                    new_file = {"id": uid(), "name": safe_name(source.name), "path": relative,
+                                "hash": digest, "size": len(data)}
+                    if self.library:
+                        new_file["storage"] = "library"
+                    if extracted.get("recognition_version"):
+                        new_file["recognition"] = extracted
+                    old_ids = {f["id"] for f in old_files}
+                    target_item["files"] = sort_files([f for f in target_item["files"] if f["id"] not in old_ids] + [new_file])
+                    target_item.pop("manual_verification", None)
+                    target_item.pop("mail_ofd_reference", None)
+                    if str(source) not in target_item["sources"]:
+                        target_item["sources"].append(str(source))
+                    cache = {(digest, suffix): extracted}
+                    self._refresh_item_summary_from_files(target_item, cache=cache)
+                    self._verify(target_item, cache=cache)
+            except Exception:
+                self._discard_created_files(created)
+                raise
+            finally:
+                self._transaction_created = None
+            removed_old = self._permanent_delete_files(to_delete)
+            return {
+                "invoice_id": invoice_id,
+                "file": new_file,
+                "removed_old_files": removed_old,
+                "retained_for_batches": retained_for_batches,
+            }
+
+    def add_original(self, revision: int, invoice_id: str, new_path: str | Path) -> dict:
+        """为指定发票补充一份原件（例如补充缺失原件或为仅 XML 记录补齐 PDF）。"""
+        with self.mutex:
+            self._check()
+            if revision != self.data["revision"]:
+                raise UserError("页面资料已更新，请刷新后重试。")
+            item = self.invoice(invoice_id)
+            if item.get("reimbursement_status") in OCCUPIED_STATUSES or item.get("archived"):
+                raise UserError("请先释放批次占用并保持在候选中，再补充原件。")
+            source, suffix, data, digest, extracted, local = self._read_replacement_source(new_path, allow_xml=True)
+            if any(file["hash"] == digest for file in item["files"]):
+                raise UserError("该发票已关联完全相同的原件文件。")
+            current_key = identity(item)
+            new_key = identity(extracted)
+            if current_key and new_key and current_key != new_key:
+                raise UserError(f"所选文件的发票号码（{extracted.get('number', '')}）与当前记录（{item.get('number', '')}）不一致，已取消补充。")
+            if new_key and any(other["id"] != invoice_id and _protects_identity(other) and _record_identity(other) == new_key
+                               for other in self.data["invoices"]):
+                raise UserError("资料库中已存在同发票号码的其他记录，请核对后再补充。")
+            created = []
+            self._transaction_created = created
+            try:
+                with self.change(revision):
+                    target_item = self.invoice(invoice_id)
+                    if self.library:
+                        relative = (local.relative_to(self.library).as_posix() if local else
+                                    self._save_library_file(self.library, source.name, data, digest))
+                    else:
+                        relative = f"objects/{digest}{suffix}"
+                        self._ensure_original(self._object_path(relative), data, digest)
+                    new_file = {"id": uid(), "name": safe_name(source.name), "path": relative,
+                                "hash": digest, "size": len(data)}
+                    if self.library:
+                        new_file["storage"] = "library"
+                    if extracted.get("recognition_version"):
+                        new_file["recognition"] = extracted
+                    target_item["files"] = sort_files(target_item["files"] + [new_file])
+                    target_item.pop("manual_verification", None)
+                    if str(source) not in target_item["sources"]:
+                        target_item["sources"].append(str(source))
+                    cache = {(digest, suffix): extracted}
+                    self._refresh_item_summary_from_files(target_item, cache=cache)
+                    self._verify(target_item, cache=cache)
+            except Exception:
+                self._discard_created_files(created)
+                raise
+            finally:
+                self._transaction_created = None
+            return {"invoice_id": invoice_id, "file": new_file}
+
+    def remove_original(self, revision: int, invoice_id: str, file_id: str, *, delete_file: bool = True) -> dict:
+        """从多原件发票中移除其中一份原件，并永久清理已无引用的磁盘原件。"""
+        with self.mutex:
+            self._check()
+            if revision != self.data["revision"]:
+                raise UserError("页面资料已更新，请刷新后重试。")
+            item = self.invoice(invoice_id)
+            if item.get("reimbursement_status") in OCCUPIED_STATUSES or item.get("archived"):
+                raise UserError("请先释放批次占用并保持在候选中，再移除原件。")
+            target_file = next((file for file in item["files"] if file["id"] == file_id), None)
+            if target_file is None:
+                raise UserError("找不到要移除的原件，请刷新后重试。")
+            if len(item["files"]) <= 1:
+                raise UserError("发票至少需要保留一份原件。如需更换请使用「替换原件」，如需彻底移除请使用「删除发票」。")
+            remaining_refs = self._referenced_original_paths(exclude_file_pairs={(invoice_id, file_id)})
+            to_delete = []
+            retained_for_batches = 0
+            try:
+                old_path = self._original_path(target_file)
+            except UserError:
+                old_path = None
+            if old_path is not None and old_path.is_file():
+                if old_path in remaining_refs:
+                    retained_for_batches += 1
+                else:
+                    checked = self._validate_deletable_file(target_file, allow_library=delete_file)
+                    if checked is not None:
+                        to_delete.append(checked)
+            with self.change(revision):
+                target_item = self.invoice(invoice_id)
+                target_item["files"] = sort_files([f for f in target_item["files"] if f["id"] != file_id])
+                target_item.pop("manual_verification", None)
+                cache = {}
+                self._refresh_item_summary_from_files(target_item, cache=cache)
+                self._verify(target_item, cache=cache)
+            removed_files = self._permanent_delete_files(to_delete)
+            return {
+                "invoice_id": invoice_id,
+                "removed_files": removed_files,
+                "retained_for_batches": retained_for_batches,
+            }
+
+    def library_health(self) -> dict:
+        """检查资料库中的缺失原件记录与工作区 objects/ 内的孤立冗余文件。"""
+        with self.mutex:
+            self._check()
+            missing_invoice_ids = [
+                item["id"] for item in self.data["invoices"]
+                if any(not self._original_exists(file) for file in item["files"])
+            ]
+            referenced = self._referenced_original_paths()
+            objects_dir = self._objects_directory()
+            orphans = {}
+            if objects_dir.is_dir():
+                for path in sorted(objects_dir.iterdir()):
+                    if path not in referenced and (info := self._orphan_stat(path)) is not None:
+                        orphans[path] = info
+            return {
+                "revision": self.data["revision"],
+                "missing_invoice_ids": missing_invoice_ids,
+                "orphan_files": orphans,
+                "orphan_bytes": sum(info.st_size for info in orphans.values()),
+            }
+
+    def _orphan_stat(self, path: Path) -> os.stat_result | None:
+        if path.parent != self._objects_directory() or path.resolve() != path:
+            return None
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        return info if stat.S_ISREG(info.st_mode) else None
+
+    def cleanup_orphan_files(self, revision: int, confirmed: dict[Path, os.stat_result]) -> dict:
+        """永久清理已确认且仍无引用的工作区归档文件。"""
+        with self.mutex:
+            self._check()
+            if revision != self.data["revision"]:
+                raise UserError("页面资料已更新，请刷新后重试。")
+            referenced = self._referenced_original_paths()
+            orphans = {path: info for path, info in confirmed.items() if path not in referenced}
+            for path, confirmed_info in orphans.items():
+                if self._orphan_stat(path) != confirmed_info:
+                    continue
+                try:
+                    check_delete_access(path)
+                except OSError as exc:
+                    raise UserError(f"文件被其他程序占用，请关闭相关程序后重试：{path.name}") from exc
+            removed = 0
+            freed = 0
+            self._check()
+            for path, confirmed_info in orphans.items():
+                info = self._orphan_stat(path)
+                if (info != confirmed_info or info.st_mtime_ns != confirmed_info.st_mtime_ns
+                        or info.st_ctime_ns != confirmed_info.st_ctime_ns):
+                    continue
+                path.unlink()
+                removed += 1
+                freed += info.st_size
+            return {"removed_files": removed, "freed_bytes": freed}
